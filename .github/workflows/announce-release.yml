@@ -195,6 +195,9 @@ jobs:
     # issue job or the changelog filter actually failed.
     if: ${{ always() && !cancelled() && !contains(needs.*.result, 'failure') }}
     runs-on: team-${{ inputs.team }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Build links list
         id: links
