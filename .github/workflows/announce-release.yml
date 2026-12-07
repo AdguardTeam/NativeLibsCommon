@@ -82,6 +82,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      issues: write
     uses: AdGuardSoftwareLimited/actions/.github/workflows/create-gh-issue.yml@master
     with:
       target_repo: ${{ fromJSON(inputs.targets)[0].repo }}
@@ -104,6 +105,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      issues: write
     uses: AdGuardSoftwareLimited/actions/.github/workflows/create-gh-issue.yml@master
     with:
       target_repo: ${{ fromJSON(inputs.targets)[1].repo }}
@@ -126,6 +128,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      issues: write
     uses: AdGuardSoftwareLimited/actions/.github/workflows/create-gh-issue.yml@master
     with:
       target_repo: ${{ fromJSON(inputs.targets)[2].repo }}
@@ -148,6 +151,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      issues: write
     uses: AdGuardSoftwareLimited/actions/.github/workflows/create-gh-issue.yml@master
     with:
       target_repo: ${{ fromJSON(inputs.targets)[3].repo }}
@@ -170,6 +174,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      issues: write
     uses: AdGuardSoftwareLimited/actions/.github/workflows/create-gh-issue.yml@master
     with:
       target_repo: ${{ fromJSON(inputs.targets)[4].repo }}
