@@ -139,6 +139,35 @@ TEST_F(RegexTest, RegexNoMatch) {
     ASSERT_TRUE(std::holds_alternative<ag::RegexNoMatch>(match));
 }
 
+TEST_F(RegexTest, RegexDefaultMatchLimit) {
+    auto compiled = ag::Regex::compile("(a+)+$");
+    ASSERT_TRUE(std::holds_alternative<ag::Regex>(compiled));
+    auto regex = std::get<ag::Regex>(compiled);
+
+    std::string text(1000, 'a');
+    text.push_back('b');
+
+    auto match = regex.match(text);
+    const auto *error = std::get_if<ag::RegexMatchError>(&match);
+    ASSERT_NE(error, nullptr);
+    EXPECT_TRUE(error->error == PCRE2_ERROR_MATCHLIMIT || error->error == PCRE2_ERROR_DEPTHLIMIT);
+}
+
+TEST_F(RegexTest, RegexCustomHeapLimit) {
+    auto compiled = ag::Regex::compile("abc");
+    ASSERT_TRUE(std::holds_alternative<ag::Regex>(compiled));
+    auto regex = std::get<ag::Regex>(compiled);
+
+    ag::UniquePtr<pcre2_match_context, &pcre2_match_context_free> context{pcre2_match_context_create(nullptr)};
+    ASSERT_NE(context, nullptr);
+    ASSERT_EQ(0, pcre2_set_heap_limit(context.get(), 0));
+
+    auto match = regex.match("abc", 0, 0, context.get());
+    const auto *error = std::get_if<ag::RegexMatchError>(&match);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(PCRE2_ERROR_HEAPLIMIT, error->error);
+}
+
 TEST_F(RegexTest, Utf8) {
     uint32_t width = 0;
     int retval = pcre2_config(PCRE2_CONFIG_COMPILED_WIDTHS, &width);

@@ -1,0 +1,87 @@
+Subject: [PATCH] Reinitialize notify fds when reading them fails
+
+A third party can close the notify fds. If reading a notify fd fails,
+recreate the fds by calling event_reinit(). Retry up to 20 times with a
+100 ms delay (NordVPN issue, see CoreLibs#1082).
+
+Upstream removed the event_reinit() running-loop check, so the separate
+event_reinit_notifyfds() entry point is no longer needed.
+
+diff --git a/event.c b/event.c
+index a40ad61..b7b5c48 100644
+--- a/event.c
++++ b/event.c
+@@ -3615,14 +3615,34 @@ evthread_notify_drain_default(evutil_socket_t fd, short what, void *arg)
+ {
+ 	unsigned char buf[1024];
+ 	struct event_base *base = arg;
++	int n;
+ #ifdef _WIN32
+-	while (recv(fd, (char*)buf, sizeof(buf), 0) > 0)
++	while ((n = recv(fd, (char*)buf, sizeof(buf), 0)) > 0)
+ 		;
+ #else
+-	while (read(fd, (char*)buf, sizeof(buf)) > 0)
++	while ((n = read(fd, (char*)buf, sizeof(buf))) > 0)
+ 		;
+ #endif
+ 
++	if (n == 0 || !EVUTIL_ERR_RW_RETRIABLE(evutil_socket_geterror(fd))) {
++		event_warnx("%s: recv from notify fd failed, reinitializing event base", __func__);
++		int reinit_tries_count = 20;
++		struct timeval reinit_timeout_ms = { 0, 100 * 1000 };
++		// The purpose of the combination the loop and the sleep is NordVpn issue
++		// see more in https://github.com/AdguardTeam/CoreLibs/issues/1082
++		for (int i = 0; i < reinit_tries_count; i++) {
++			evutil_usleep_(&reinit_timeout_ms);
++			n = event_reinit(base);
++			if (n == 0) {
++				event_msgx("%s: event_reinit successful after %d attempts", __func__, i + 1);
++				break;
++			}
++		}
++		if (n != 0) {
++			event_sock_err(1, fd, "%s: event_reinit", __func__);
++		}
++	}
++
+ 	EVBASE_ACQUIRE_LOCK(base, th_base_lock);
+ 	base->is_notify_pending = 0;
+ 	EVBASE_RELEASE_LOCK(base, th_base_lock);
+diff --git a/signal.c b/signal.c
+index 89f5fc1..72bfb98 100644
+--- a/signal.c
++++ b/signal.c
+@@ -148,13 +148,25 @@ evsig_cb(evutil_socket_t fd, short what, void *arg)
+ #else
+ 		n = read(fd, signals, sizeof(signals));
+ #endif
+-		if (n == -1) {
+-			int err = evutil_socket_geterror(fd);
+-			if (! EVUTIL_ERR_RW_RETRIABLE(err))
+-				event_sock_err(1, fd, "%s: recv", __func__);
+-			break;
+-		} else if (n == 0) {
+-			/* XXX warn? */
++		if (n <= 0) {
++			if (n == 0 || !EVUTIL_ERR_RW_RETRIABLE(evutil_socket_geterror(fd))) {
++				event_warnx("%s: recv from signal fd failed, reinitializing event base", __func__);
++				int reinit_tries_count = 20;
++				struct timeval reinit_timeout_ms = { 0, 100 * 1000 };
++				// The purpose of the combination the loop and the sleep is NordVpn issue
++				// see more in https://github.com/AdguardTeam/CoreLibs/issues/1082
++				for (i = 0; i < reinit_tries_count; i++) {
++					evutil_usleep_(&reinit_timeout_ms);
++					n = event_reinit(base);
++					if (n == 0) {
++						event_msgx("%s: event_reinit successful after %d attempts", __func__, i + 1);
++						break;
++					}
++				}
++				if (n != 0) {
++					event_sock_err(1, fd, "%s: event_reinit", __func__);
++				}
++			}
+ 			break;
+ 		}
+ 		for (i = 0; i < n; ++i) {

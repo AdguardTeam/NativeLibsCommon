@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Bumped `libevent` to 2.1.13 and `pcre2` to 10.49.
+
 ### Deprecated
 
 ### Removed
@@ -17,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 ### Security
+
+- Bounded PCRE2 match, depth, and heap limits so a crafted regular expression
+  cannot consume excessive CPU or memory.
 
 ## [8.2.3] - 2026-12-10
 

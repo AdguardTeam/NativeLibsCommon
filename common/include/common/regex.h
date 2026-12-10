@@ -12,6 +12,20 @@ namespace ag {
 
 using Pcre2CodePtr = UniquePtr<pcre2_code, &pcre2_code_free>;
 
+/**
+ * Default limits for PCRE2 matching and compilation.
+ */
+namespace regex_limits {
+/** Maximum number of matching function calls for one starting position. */
+inline constexpr uint32_t MATCH_LIMIT = 1'000'000;
+/** Maximum depth of nested backtracking. */
+inline constexpr uint32_t DEPTH_LIMIT = 10'000;
+/** Maximum heap memory in KiB. */
+inline constexpr uint32_t HEAP_LIMIT_KIB = 8 * 1024;
+/** Maximum depth of parenthesis nesting in a pattern. */
+inline constexpr uint32_t PARENS_NEST_LIMIT = 250;
+} // namespace regex_limits
+
 struct RegexReplaceError {
     /** Error code */
     int error;
