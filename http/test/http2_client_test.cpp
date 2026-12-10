@@ -11,6 +11,8 @@
 #include "common/logger.h"
 #include "common/utils.h"
 
+#include "http2_test_util.h"
+
 constexpr std::string_view PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 constexpr uint8_t OUTGOING_CLIENT_SETTINGS_FRAME[] = {0x00, 0x00, 0x1e, // length
@@ -204,6 +206,27 @@ protected:
         ASSERT_EQ(ag::utils::encode_to_hex({m_output.data(), m_output.size()}), ag::utils::encode_to_hex(data));
         m_output.clear();
     }
+
+    std::optional<uint32_t> submit_get() {
+        ag::http::Request req(ag::http::HTTP_2_0, "GET", "/bytes/42");
+        req.scheme("http");
+        req.authority("httpbingo.org");
+        req.headers().put("user-agent", "curl/7.88.1");
+        req.headers().put("accept", "*/*");
+
+        ag::Result result = m_client->submit_request(req, false);
+        if (!result.has_value()) {
+            ADD_FAILURE() << result.error()->str();
+            return std::nullopt;
+        }
+        check_no_error(m_client->flush());
+        check_output_equals({REQUEST_FRAME, std::size(REQUEST_FRAME)});
+        return result.value();
+    }
+
+    void input_ok(ag::Uint8View data) {
+        check_result(m_client->input(data), data.size());
+    }
 };
 
 TEST_F(Http2Client, Exchange) {
@@ -345,4 +368,80 @@ TEST_F(Http2Client, OutgoingTrailer) {
             ag::utils::encode_to_hex({EXPECTED_RESPONSE_DATA, std::size(EXPECTED_RESPONSE_DATA)}));
 
     ASSERT_TRUE(m_streams[stream_id].read_finished);
+}
+
+TEST_F(Http2Client, InvalidResponseHeadersAreRemoved) {
+    auto stream_id = submit_get();
+    ASSERT_TRUE(stream_id.has_value());
+
+    std::vector<uint8_t> response = ag::http::test::make_headers_frame(*stream_id,
+            {
+                    {":status", "200"},
+                    {"content-length", "0"},
+                    {"transfer-encoding", "chunked"},
+                    {"proxy-connection", "keep-alive"},
+                    {"upgrade", "h2c"},
+            },
+            true, true);
+    ASSERT_FALSE(response.empty());
+    ASSERT_NO_FATAL_FAILURE(input_ok({response.data(), response.size()}));
+
+    ASSERT_TRUE(m_streams.contains(*stream_id));
+    ASSERT_TRUE(m_streams[*stream_id].response.has_value());
+    const ag::http::Headers &headers = m_streams[*stream_id].response->headers();
+    EXPECT_FALSE(headers.contains("transfer-encoding"));
+    EXPECT_FALSE(headers.contains("proxy-connection"));
+    EXPECT_FALSE(headers.contains("upgrade"));
+    EXPECT_TRUE(m_streams[*stream_id].read_finished);
+}
+
+TEST_F(Http2Client, DuplicateContentLengthIsAccepted) {
+    auto stream_id = submit_get();
+    ASSERT_TRUE(stream_id.has_value());
+
+    std::vector<uint8_t> response = ag::http::test::make_headers_frame(*stream_id,
+            {
+                    {":status", "200"},
+                    {"content-length", "42"},
+                    {"content-length", "42"},
+            },
+            true, false);
+    ASSERT_FALSE(response.empty());
+    ASSERT_NO_FATAL_FAILURE(input_ok({response.data(), response.size()}));
+
+    ASSERT_TRUE(m_streams[*stream_id].response.has_value());
+    EXPECT_EQ(m_streams[*stream_id].response->headers().gets("content-length"), "42");
+    EXPECT_FALSE(m_streams[*stream_id].read_finished);
+
+    ASSERT_NO_FATAL_FAILURE(input_ok({DATA_FRAME, std::size(DATA_FRAME)}));
+    EXPECT_EQ(m_streams[*stream_id].body.size(), std::size(EXPECTED_RESPONSE_DATA));
+    EXPECT_TRUE(m_streams[*stream_id].read_finished);
+}
+
+TEST_F(Http2Client, ShorterBodyIsAccepted) {
+    auto stream_id = submit_get();
+    ASSERT_TRUE(stream_id.has_value());
+
+    std::vector<uint8_t> response = ag::http::test::make_headers_frame(*stream_id,
+            {
+                    {":status", "200"},
+                    {"content-length", "42"},
+            },
+            true, false);
+    ASSERT_FALSE(response.empty());
+    ASSERT_NO_FATAL_FAILURE(input_ok({response.data(), response.size()}));
+
+    constexpr uint8_t SHORT_BODY[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    std::vector<uint8_t> data = ag::http::test::make_data_frame(*stream_id, {SHORT_BODY, std::size(SHORT_BODY)}, true);
+    ASSERT_FALSE(data.empty());
+    ASSERT_NO_FATAL_FAILURE(input_ok({data.data(), data.size()}));
+
+    EXPECT_EQ(m_streams[*stream_id].body.size(), std::size(SHORT_BODY));
+    EXPECT_TRUE(m_streams[*stream_id].read_finished);
+    EXPECT_EQ(m_streams[*stream_id].error, NGHTTP2_NO_ERROR);
+}
+
+TEST_F(Http2Client, UnexpectedSettingsAckIsIgnored) {
+    ASSERT_NO_FATAL_FAILURE(input_ok({SETTINGS_ACK_FRAME, std::size(SETTINGS_ACK_FRAME)}));
+    EXPECT_TRUE(m_streams.empty());
 }

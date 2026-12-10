@@ -1,0 +1,166 @@
+diff --git a/lib/includes/nghttp2/nghttp2.h b/lib/includes/nghttp2/nghttp2.h
+index eac6912..7918aca 100644
+--- a/lib/includes/nghttp2/nghttp2.h
++++ b/lib/includes/nghttp2/nghttp2.h
+@@ -3188,6 +3188,19 @@ NGHTTP2_EXTERN void nghttp2_option_set_max_outbound_ack(nghttp2_option *option,
+ NGHTTP2_EXTERN void nghttp2_option_set_max_settings(nghttp2_option *option,
+                                                     size_t val);
+ 
++/**
++ * @function
++ *
++ * This option prevents the library from sending empty SETTINGS frame with ACK
++ * flag set automatically when SETTINGS frame is received.
++ * If this option is set to nonzero, the library won't send empty
++ * SETTINGS frame with ACK flag set in the response for incoming SETTINGS
++ * frame.  The application can send SETTINGS frame with ACK flag set using
++ * `nghttp2_submit_settings()` with :enum:`nghttp2_flag.NGHTTP2_FLAG_ACK`
++ * as flags parameter.
++ */
++NGHTTP2_EXTERN void nghttp2_option_set_no_auto_settings_ack(nghttp2_option *option, int val);
++
+ /**
+  * @function
+  *
+@@ -5100,8 +5113,21 @@ NGHTTP2_EXTERN int nghttp2_submit_rst_stream(nghttp2_session *session,
+  * pointer to the array of :type:`nghttp2_settings_entry`.  The |niv|
+  * indicates the number of :type:`nghttp2_settings_entry`.
+  *
+- * The |flags| is currently ignored and should be
+- * :enum:`nghttp2_flag.NGHTTP2_FLAG_NONE`.
++ * The |flags| must be one of the following values:
++ *
++ * * :enum:`nghttp2_flag.NGHTTP2_FLAG_NONE`
++ * * :enum:`nghttp2_flag.NGHTTP2_FLAG_ACK`
++ *
++ * Unless `nghttp2_option_set_no_auto_settings_ack()` is used, the |flags|
++ * should be :enum:`nghttp2_flag.NGHTTP2_FLAG_NONE` and
++ * SETTINGS with :enum:`nghttp2_flag.NGHTTP2_FLAG_ACK` is
++ * automatically submitted by the library and application could not
++ * send it at its will.
++ *
++ * Otherwise the application must confirm the received settings by
++ * calling `nghttp2_submit_settings` with the flags set to
++ * :enum:`nghttp2_flag.NGHTTP2_FLAG_ACK` and empty settings
++ * (e.g. the |niv| must be 0).
+  *
+  * This function does not take ownership of the |iv|.  This function
+  * copies all the elements in the |iv|.
+@@ -5110,16 +5136,19 @@ NGHTTP2_EXTERN int nghttp2_submit_rst_stream(nghttp2_session *session,
+  * size becomes strictly larger than NGHTTP2_MAX_WINDOW_SIZE, GOAWAY
+  * frame is submitted and the connection will be terminated.
+  *
+- * SETTINGS with :enum:`nghttp2_flag.NGHTTP2_FLAG_ACK` is
+- * automatically submitted by the library and application could not
+- * send it at its will.
+- *
+  * This function returns 0 if it succeeds, or one of the following
+  * negative error codes:
+  *
+  * :enum:`nghttp2_error.NGHTTP2_ERR_INVALID_ARGUMENT`
+  *     The |iv| contains invalid value (e.g., initial window size
+- *     strictly greater than (1 << 31) - 1.
++ *     strictly greater than (1 << 31) - 1;
++ *     or the |flags| is set to :enum:`nghttp2_flag.NGHTTP2_FLAG_ACK`
++ *     but the manual SETTINGS confirmation was not configured with
++ *     `nghttp2_option_set_no_auto_settings_ack()`;
++ *     or the |flags| is set to :enum:`nghttp2_flag.NGHTTP2_FLAG_ACK`
++ *     and the |niv| is non-zero;
++ *     or the |flags| is neither :enum:`nghttp2_flag.NGHTTP2_FLAG_NONE`
++ *     nor :enum:`nghttp2_flag.NGHTTP2_FLAG_ACK`.
+  * :enum:`nghttp2_error.NGHTTP2_ERR_NOMEM`
+  *     Out of memory.
+  */
+diff --git a/lib/nghttp2_option.c b/lib/nghttp2_option.c
+index a1aa273..6a4746f 100644
+--- a/lib/nghttp2_option.c
++++ b/lib/nghttp2_option.c
+@@ -131,6 +131,11 @@ void nghttp2_option_set_max_settings(nghttp2_option *option, size_t val) {
+   option->max_settings = val;
+ }
+ 
++void nghttp2_option_set_no_auto_settings_ack(nghttp2_option *option, int val) {
++    option->opt_set_mask |= NGHTTP2_OPT_NO_AUTO_SETTINGS_ACK;
++    option->no_auto_settings_ack = val;
++}
++
+ void nghttp2_option_set_server_fallback_rfc7540_priorities(
+   nghttp2_option *option, int val) {
+   option->opt_set_mask |= NGHTTP2_OPT_SERVER_FALLBACK_RFC7540_PRIORITIES;
+diff --git a/lib/nghttp2_option.h b/lib/nghttp2_option.h
+index d53dd98..2ecd05f 100644
+--- a/lib/nghttp2_option.h
++++ b/lib/nghttp2_option.h
+@@ -74,6 +74,7 @@
+ #define NGHTTP2_OPT_MAX_CONTINUATIONS 0x010000U
+ #define NGHTTP2_OPT_GLITCH_RATE_LIMIT 0x020000U
+ #define NGHTTP2_OPT_MAX_OUTBOUND_QUEUE_SIZE 0x040000U
++#define NGHTTP2_OPT_NO_AUTO_SETTINGS_ACK 0x080000U
+ 
+ /**
+  * Struct to store option values for nghttp2_session.
+@@ -162,6 +163,10 @@ struct nghttp2_option {
+    * NGHTTP2_OPT_USER_RECV_EXT_TYPES
+    */
+   uint8_t user_recv_ext_types[32];
++  /**
++   * NGHTTP2_OPT_NO_AUTO_SETTINGS_ACK
++   */
++  int no_auto_settings_ack;
+ };
+ 
+ #endif /* !defined(NGHTTP2_OPTION_H) */
+diff --git a/lib/nghttp2_session.c b/lib/nghttp2_session.c
+index bd4415f..2640bdc 100644
+--- a/lib/nghttp2_session.c
++++ b/lib/nghttp2_session.c
+@@ -586,6 +586,11 @@ static int session_new(nghttp2_session **session_ptr,
+     if (option->opt_set_mask & NGHTTP2_OPT_MAX_OUTBOUND_QUEUE_SIZE) {
+       (*session_ptr)->max_outbound_queue_size = option->max_outbound_queue_size;
+     }
++
++    if ((option->opt_set_mask & NGHTTP2_OPT_NO_AUTO_SETTINGS_ACK) &&
++        option->no_auto_settings_ack) {
++      (*session_ptr)->opt_flags |= NGHTTP2_OPTMASK_NO_AUTO_SETTINGS_ACK;
++    }
+   }
+ 
+   rv = nghttp2_hd_deflate_init2(&(*session_ptr)->hd_deflater,
+@@ -4580,7 +4585,7 @@ int nghttp2_session_on_settings_received(nghttp2_session *session,
+     session->remote_settings.no_rfc7540_priorities = 0;
+   }
+ 
+-  if (!noack && !session_is_closing(session)) {
++  if (!(session->opt_flags & NGHTTP2_OPTMASK_NO_AUTO_SETTINGS_ACK) && !noack && !session_is_closing(session)) {
+     rv = nghttp2_session_add_settings(session, NGHTTP2_FLAG_ACK, NULL, 0);
+ 
+     if (rv != 0) {
+diff --git a/lib/nghttp2_session.h b/lib/nghttp2_session.h
+index c385ddf..c143e00 100644
+--- a/lib/nghttp2_session.h
++++ b/lib/nghttp2_session.h
+@@ -55,6 +55,7 @@ extern nghttp2_stream nghttp2_stream_root;
+ #define NGHTTP2_OPTMASK_NO_HTTP_MESSAGING 0x04U
+ #define NGHTTP2_OPTMASK_NO_AUTO_PING_ACK 0x08U
+ #define NGHTTP2_OPTMASK_NO_RFC9113_LEADING_AND_TRAILING_WS_VALIDATION 0x40U
++#define NGHTTP2_OPTMASK_NO_AUTO_SETTINGS_ACK 0x80U
+ 
+ /*
+  * bitmask for built-in type to enable the default handling for that
+diff --git a/lib/nghttp2_submit.c b/lib/nghttp2_submit.c
+index 26ddd14..ee5d7fc 100644
+--- a/lib/nghttp2_submit.c
++++ b/lib/nghttp2_submit.c
+@@ -216,8 +216,10 @@ int nghttp2_submit_shutdown_notice(nghttp2_session *session) {
+ 
+ int nghttp2_submit_settings(nghttp2_session *session, uint8_t flags,
+                             const nghttp2_settings_entry *iv, size_t niv) {
+-  (void)flags;
+-  return nghttp2_session_add_settings(session, NGHTTP2_FLAG_NONE, iv, niv);
++  if (flags == NGHTTP2_FLAG_ACK && !(session->opt_flags & NGHTTP2_OPTMASK_NO_AUTO_SETTINGS_ACK)) {
++    return NGHTTP2_ERR_INVALID_ARGUMENT;
++  }
++  return nghttp2_session_add_settings(session, flags, iv, niv);
+ }
+ 
+ int32_t nghttp2_submit_push_promise(nghttp2_session *session, uint8_t flags,

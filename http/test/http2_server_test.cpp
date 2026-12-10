@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -10,6 +11,8 @@
 #include "common/http/http2.h"
 #include "common/logger.h"
 #include "common/utils.h"
+
+#include "http2_test_util.h"
 
 constexpr std::string_view PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -98,8 +101,8 @@ protected:
     std::map<uint64_t, Stream> m_streams;
     std::vector<uint8_t> m_output;
 
-    void SetUp() override {
-        ag::Result result = ag::http::Http2Server::make(ag::http::Http2Settings{},
+    void initialize(const ag::http::Http2Settings &settings = {}, bool check_handshake_output = true) {
+        ag::Result result = ag::http::Http2Server::make(settings,
                 ag::http::Http2Server::Callbacks{
                         .arg = this,
                         .on_request = on_request,
@@ -132,9 +135,20 @@ protected:
 
         ASSERT_NO_FATAL_FAILURE(check_no_error(m_server->flush()));
 
-        ASSERT_NO_FATAL_FAILURE(
-                check_output_equals({HANDSHAKE_RESPONSE_MESSAGE.data(), HANDSHAKE_RESPONSE_MESSAGE.size()}));
+        if (check_handshake_output) {
+            ASSERT_NO_FATAL_FAILURE(
+                    check_output_equals({HANDSHAKE_RESPONSE_MESSAGE.data(), HANDSHAKE_RESPONSE_MESSAGE.size()}));
+        }
         m_output.clear();
+    }
+
+    void SetUp() override {
+        initialize();
+    }
+
+    void confirm_server_settings() {
+        ASSERT_NO_FATAL_FAILURE(check_result(
+                m_server->input({SETTINGS_ACK_FRAME, std::size(SETTINGS_ACK_FRAME)}), std::size(SETTINGS_ACK_FRAME)));
     }
 
     void TearDown() override {
@@ -187,6 +201,12 @@ protected:
     void check_output_equals(ag::Uint8View data) {
         ASSERT_EQ(ag::utils::encode_to_hex({m_output.data(), m_output.size()}), ag::utils::encode_to_hex(data));
         m_output.clear();
+    }
+};
+
+struct Http2ServerWithLowConcurrencyLimit : public Http2Server {
+    void SetUp() override {
+        initialize(ag::http::Http2Settings{.max_concurrent_streams = 2}, false);
     }
 };
 
@@ -401,4 +421,76 @@ TEST_F(Http2Server, IncomingTrailer) {
     ASSERT_NO_FATAL_FAILURE(check_output_equals({EXPECTED_DATA_FRAME, std::size(EXPECTED_DATA_FRAME)}));
 
     ASSERT_TRUE(m_streams[1].closed);
+}
+
+TEST_F(Http2Server, InvalidRequestHeadersAreRemoved) {
+    std::vector<uint8_t> request = ag::http::test::make_headers_frame(1,
+            {
+                    {":method", "GET"},
+                    {":scheme", "http"},
+                    {":path", "/"},
+                    {":authority", "example.org"},
+                    {"transfer-encoding", "chunked"},
+                    {"proxy-connection", "keep-alive"},
+                    {"upgrade", "h2c"},
+            },
+            true, true);
+    ASSERT_FALSE(request.empty());
+    ASSERT_NO_FATAL_FAILURE(check_result(m_server->input({request.data(), request.size()}), request.size()));
+
+    ASSERT_TRUE(m_streams.contains(1));
+    ASSERT_TRUE(m_streams[1].request.has_value());
+    const ag::http::Headers &headers = m_streams[1].request->headers();
+    EXPECT_FALSE(headers.contains("transfer-encoding"));
+    EXPECT_FALSE(headers.contains("proxy-connection"));
+    EXPECT_FALSE(headers.contains("upgrade"));
+    EXPECT_TRUE(m_streams[1].read_finished);
+}
+
+TEST_F(Http2ServerWithLowConcurrencyLimit, MaxConcurrentStreamsRefusedWithoutClosing) {
+    ASSERT_NO_FATAL_FAILURE(confirm_server_settings());
+
+    auto make_request = [](uint32_t stream_id) {
+        return ag::http::test::make_headers_frame(stream_id,
+                {
+                        {":method", "GET"},
+                        {":scheme", "http"},
+                        {":path", "/"},
+                        {":authority", "example.org"},
+                },
+                true, true);
+    };
+
+    std::vector<uint8_t> first = make_request(1);
+    std::vector<uint8_t> second = make_request(3);
+    std::vector<uint8_t> third = make_request(5);
+    ASSERT_FALSE(first.empty());
+    ASSERT_FALSE(second.empty());
+    ASSERT_FALSE(third.empty());
+
+    ASSERT_NO_FATAL_FAILURE(check_result(m_server->input({first.data(), first.size()}), first.size()));
+    ASSERT_NO_FATAL_FAILURE(check_result(m_server->input({second.data(), second.size()}), second.size()));
+    ASSERT_NO_FATAL_FAILURE(check_result(m_server->input({third.data(), third.size()}), third.size()));
+    ASSERT_NO_FATAL_FAILURE(check_no_error(m_server->flush()));
+
+    ASSERT_TRUE(m_streams[1].request.has_value());
+    ASSERT_TRUE(m_streams[3].request.has_value());
+    ASSERT_FALSE(m_streams[5].request.has_value());
+
+    // The extra stream must be refused with RST_STREAM, not with GOAWAY.
+    constexpr uint8_t RST_STREAM_5[] = {
+            0x00, 0x00, 0x04,       // length
+            0x03, 0x00,             // frame type = RST_STREAM, no flags
+            0x00, 0x00, 0x00, 0x05, // stream id = 5
+            0x00, 0x00, 0x00, 0x07  // error code = REFUSED_STREAM
+    };
+    auto rst = std::search(m_output.begin(), m_output.end(), std::begin(RST_STREAM_5), std::end(RST_STREAM_5));
+    EXPECT_NE(rst, m_output.end());
+
+    // A stream error must not close the connection.
+    EXPECT_FALSE(m_streams[1].closed);
+    EXPECT_FALSE(m_streams[3].closed);
+    ASSERT_NO_FATAL_FAILURE(
+            check_result(m_server->input({SESSION_WINDOW_UPDATE_FRAME, std::size(SESSION_WINDOW_UPDATE_FRAME)}),
+                    std::size(SESSION_WINDOW_UPDATE_FRAME)));
 }
