@@ -8,17 +8,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Added a `version` output to the reusable `prepare-release` workflow, so callers can use the resolved release version in follow-up jobs.
-
 ### Changed
-
-- `nghttp2` is updated from `1.56.0` to `1.71.0`, which fixes CVE-2024-28182 (HTTP/2 CONTINUATION flood).
 
 ### Deprecated
 
 ### Removed
 
 ### Fixed
+
+### Security
+
+## [8.2.3] - 2026-12-10
+
+### Added
+
+- Added a `version` output to the reusable `prepare-release` workflow, so callers can use the resolved release version in follow-up jobs.
+
+### Changed
+
+- `nghttp2` is updated from `1.56.0` to `1.71.0`, which fixes CVE-2024-28182 (HTTP/2 CONTINUATION flood).
 
 ### Security
 
@@ -1339,7 +1347,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Introduce Error class
 
-[Unreleased]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.2...HEAD
+[Unreleased]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.3...HEAD
+[8.2.3]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.2...v8.2.3
 [8.2.2]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.1...v8.2.2
 [8.2.1]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.0...v8.2.1
 [8.2.0]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.1.55...v8.2.0
