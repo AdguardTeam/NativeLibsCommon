@@ -139,6 +139,69 @@ TEST_F(RegexTest, RegexNoMatch) {
     ASSERT_TRUE(std::holds_alternative<ag::RegexNoMatch>(match));
 }
 
+TEST_F(RegexTest, RegexDefaultMatchLimit) {
+    auto compiled = ag::Regex::compile("(a+)+$");
+    ASSERT_TRUE(std::holds_alternative<ag::Regex>(compiled));
+    auto regex = std::get<ag::Regex>(compiled);
+
+    // The limit must not affect ordinary matches.
+    auto match = regex.match("aaaa");
+    ASSERT_TRUE(std::holds_alternative<ag::RegexMatch>(match));
+
+    // 21 'a's take about 2M backtracking steps. This is above the 1M default
+    // but below PCRE2's built-in 10M default, so the error proves that the
+    // bounded default context is applied.
+    std::string text(21, 'a');
+    text.push_back('b');
+
+    match = regex.match(text);
+    const auto *error = std::get_if<ag::RegexMatchError>(&match);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(PCRE2_ERROR_MATCHLIMIT, error->error);
+}
+
+TEST_F(RegexTest, RegexReplaceDefaultMatchLimit) {
+    auto compiled = ag::Regex::compile("(a+)+$");
+    ASSERT_TRUE(std::holds_alternative<ag::Regex>(compiled));
+    auto regex = std::get<ag::Regex>(compiled);
+
+    std::string text(21, 'a');
+    text.push_back('b');
+
+    auto result = regex.replace(0, text, "x");
+    const auto *error = std::get_if<ag::RegexReplaceError>(&result);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(PCRE2_ERROR_MATCHLIMIT, error->error);
+}
+
+TEST_F(RegexTest, RegexReplaceAll) {
+    auto compiled = ag::Regex::compile("a");
+    ASSERT_TRUE(std::holds_alternative<ag::Regex>(compiled));
+    auto regex = std::get<ag::Regex>(compiled);
+
+    auto result = regex.replace_all(0, "banana", "o");
+    ASSERT_TRUE(std::holds_alternative<ag::RegexReplaceAllSuccess>(result));
+    EXPECT_EQ("bonono", std::get<ag::RegexReplaceAllSuccess>(result).string);
+}
+
+TEST_F(RegexTest, RegexUsesProvidedMatchContext) {
+    auto compiled = ag::Regex::compile("abc");
+    ASSERT_TRUE(std::holds_alternative<ag::Regex>(compiled));
+    auto regex = std::get<ag::Regex>(compiled);
+
+    // A zero heap limit makes even a trivial match fail. This proves that
+    // match() passes the caller-supplied context to pcre2_match() instead of
+    // always using the default one.
+    ag::UniquePtr<pcre2_match_context, &pcre2_match_context_free> context{pcre2_match_context_create(nullptr)};
+    ASSERT_NE(context, nullptr);
+    ASSERT_EQ(0, pcre2_set_heap_limit(context.get(), 0));
+
+    auto match = regex.match("abc", 0, 0, context.get());
+    const auto *error = std::get_if<ag::RegexMatchError>(&match);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(PCRE2_ERROR_HEAPLIMIT, error->error);
+}
+
 TEST_F(RegexTest, Utf8) {
     uint32_t width = 0;
     int retval = pcre2_config(PCRE2_CONFIG_COMPILED_WIDTHS, &width);

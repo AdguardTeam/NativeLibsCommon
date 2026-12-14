@@ -20,6 +20,30 @@ static std::string pcre2_error_to_string(int code) {
     return {error_message, error_message + ret};
 }
 
+static pcre2_match_context *get_default_match_context() {
+    static const UniquePtr<pcre2_match_context, &pcre2_match_context_free> context = [] {
+        UniquePtr<pcre2_match_context, &pcre2_match_context_free> result{pcre2_match_context_create(nullptr)};
+        if (result != nullptr) {
+            pcre2_set_match_limit(result.get(), regex_limits::MATCH_LIMIT);
+            pcre2_set_depth_limit(result.get(), regex_limits::DEPTH_LIMIT);
+            pcre2_set_heap_limit(result.get(), regex_limits::HEAP_LIMIT_KIB);
+        }
+        return result;
+    }();
+    return context.get();
+}
+
+static pcre2_compile_context *get_default_compile_context() {
+    static const UniquePtr<pcre2_compile_context, &pcre2_compile_context_free> context = [] {
+        UniquePtr<pcre2_compile_context, &pcre2_compile_context_free> result{pcre2_compile_context_create(nullptr)};
+        if (result != nullptr) {
+            pcre2_set_parens_nest_limit(result.get(), regex_limits::PARENS_NEST_LIMIT);
+        }
+        return result;
+    }();
+    return context.get();
+}
+
 std::string ag::RegexReplaceError::to_string() const {
     return pcre2_error_to_string(this->error);
 }
@@ -28,17 +52,20 @@ RegexReplaceOnceResult Regex::replace(uint32_t options, std::string_view pattern
         pcre2_match_context *match_context) const {
     std::string result(pattern.length(), '\0');
 
+    pcre2_match_context *effective_match_context =
+            match_context != nullptr ? match_context : get_default_match_context();
+
     // `+ 1` is needed as pcre counts the terminating null as well
     size_t result_length = result.length() + 1;
     options |= PCRE2_SUBSTITUTE_OVERFLOW_LENGTH; // Ask PCRE2 to compute required output length.
     int retval = pcre2_substitute(m_regex.get(), (PCRE2_SPTR8) pattern.data(), pattern.length(),
             /* start_offset */ 0, options,
-            /* match_data */ nullptr, match_context, (PCRE2_SPTR8) replace_expression.data(),
+            /* match_data */ nullptr, effective_match_context, (PCRE2_SPTR8) replace_expression.data(),
             replace_expression.length(), (PCRE2_UCHAR8 *) result.data(), &result_length);
     if (retval == PCRE2_ERROR_NOMEMORY) {
         result.resize(result_length);
         retval = pcre2_substitute(m_regex.get(), (PCRE2_SPTR8) pattern.data(), pattern.length(), 0, options, nullptr,
-                nullptr, (PCRE2_SPTR8) replace_expression.data(), replace_expression.length(),
+                effective_match_context, (PCRE2_SPTR8) replace_expression.data(), replace_expression.length(),
                 (PCRE2_UCHAR8 *) result.data(), &result_length);
     }
 
@@ -109,8 +136,10 @@ ag::Regex::CompileResult ag::Regex::compile(
         std::string_view regex, uint32_t options, pcre2_compile_context_8 *compile_context) {
     int error = 0;
     PCRE2_SIZE error_offset = 0;
-    Pcre2CodePtr compiled(
-            pcre2_compile((PCRE2_SPTR8) regex.data(), regex.length(), options, &error, &error_offset, compile_context));
+    pcre2_compile_context *effective_compile_context =
+            compile_context != nullptr ? compile_context : get_default_compile_context();
+    Pcre2CodePtr compiled(pcre2_compile(
+            (PCRE2_SPTR8) regex.data(), regex.length(), options, &error, &error_offset, effective_compile_context));
     if (compiled == nullptr) {
         return RegexCompileError{
                 .pattern = std::string(regex),
@@ -128,8 +157,9 @@ ag::Regex::MatchResult ag::Regex::match(
 
     UniquePtr<pcre2_match_data, &pcre2_match_data_free> match_data{pcre2_match_data_create_from_pattern(re, nullptr)};
 
-    int res = pcre2_match(
-            re, (PCRE2_SPTR8) text.data(), text.length(), start_offset, options, match_data.get(), mcontext);
+    pcre2_match_context *effective_match_context = mcontext != nullptr ? mcontext : get_default_match_context();
+    int res = pcre2_match(re, (PCRE2_SPTR8) text.data(), text.length(), start_offset, options, match_data.get(),
+            effective_match_context);
 
     std::vector<std::pair<size_t, size_t>> matched_groups;
     if (res > 0) {

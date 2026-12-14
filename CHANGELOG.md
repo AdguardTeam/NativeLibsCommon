@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `libevent` is updated from `2.1.11` to `2.1.13`, and `pcre2` is updated from `10.37` to `10.49`.
+- `ag::Regex` now applies bounded PCRE2 limits when no context is passed.
+- An `ag::Regex` match can now return a match, depth, or heap limit error instead of matching.
+- A caller-supplied PCRE2 context is used unchanged and is not bounded by `regex_limits`.
+
 ### Deprecated
 
 ### Removed
@@ -17,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 ### Security
+
+- Bounded PCRE2 match, depth, heap, and parenthesis nesting limits so a crafted regular
+  expression cannot consume excessive CPU or memory.
 
 ## [8.2.3] - 2026-12-10
 

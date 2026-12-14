@@ -26,7 +26,7 @@ class NativeLibsCommon(ConanFile):
     def requirements(self):
         self.requires("brotli/1.2.1", transitive_headers=True)
         self.requires("fmt/12.1.0", transitive_headers=True)
-        self.requires("libevent/2.1.11@adguard/oss", transitive_headers=True)
+        self.requires("libevent/2.1.13@adguard/oss", transitive_headers=True)
         self.requires("llhttp/9.3.0@adguard/oss", transitive_headers=True)
         self.requires("magic_enum/0.9.5", transitive_headers=True)
         self.requires("nghttp2/1.71.0@adguard/oss", transitive_headers=True)
@@ -36,7 +36,7 @@ class NativeLibsCommon(ConanFile):
             self.requires("openssl/4.0.2@adguard/oss", transitive_headers=True, force=True)
         else:
             self.requires("openssl/boring-2026-05-08@adguard/oss", transitive_headers=True)
-        self.requires("pcre2/10.37@adguard/oss", transitive_headers=True)
+        self.requires("pcre2/10.49@adguard/oss", transitive_headers=True)
 
     def build_requirements(self):
         self.test_requires("gtest/1.14.0")

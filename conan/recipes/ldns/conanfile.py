@@ -9,7 +9,10 @@ class LdnsConan(ConanFile):
     settings = "os", "compiler", "build_type", "arch"
     options = {"shared": [True, False], "fPIC": [True, False]}
     default_options = {"shared": False, "fPIC": True}
-    requires = ["libevent/2.1.11@adguard/oss"]
+    # Keep the libevent version in sync with native_libs_common: ldns is a
+    # dependency of core-libs and dns-libs, so a mismatch makes Conan resolve
+    # two libevent versions and fail the dependency graph.
+    requires = ["libevent/2.1.13@adguard/oss"]
     exports_sources = ["compat/*", "windows/*", "*.patch", "CMakeLists.txt"]
 
     def config_options(self):

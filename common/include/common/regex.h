@@ -12,6 +12,27 @@ namespace ag {
 
 using Pcre2CodePtr = UniquePtr<pcre2_code, &pcre2_code_free>;
 
+/**
+ * Default limits for PCRE2 matching and compilation.
+ * @note The limits are applied through the default contexts. A default context
+ * is used when the corresponding `compile_context` or `match_context` argument
+ * is `nullptr`. A caller-supplied context is used as is and is not changed.
+ */
+namespace regex_limits {
+/** Maximum number of matching function calls for one starting position. */
+inline constexpr uint32_t MATCH_LIMIT = 1'000'000;
+/** Maximum depth of nested backtracking. */
+inline constexpr uint32_t DEPTH_LIMIT = 10'000;
+/** Maximum heap memory in KiB. */
+inline constexpr uint32_t HEAP_LIMIT_KIB = 8 * 1024;
+/**
+ * Maximum depth of parenthesis nesting in a pattern.
+ * PCRE2 10.49 uses this value by default. The explicit value keeps the policy
+ * stable if a future PCRE2 version changes its default.
+ */
+inline constexpr uint32_t PARENS_NEST_LIMIT = 250;
+} // namespace regex_limits
+
 struct RegexReplaceError {
     /** Error code */
     int error;
@@ -89,7 +110,9 @@ public:
      * Compile the regular expression
      * @param regex String representation of the expression
      * @param options The expression options (optional)
-     * @param compile_context The compile context (optional)
+     * @param compile_context The compile context (optional). Pass `nullptr` to
+     * use the default context bounded by `regex_limits`. A supplied context is
+     * used as is.
      * @return see `RegexCompileResult`
      */
     static CompileResult compile(
@@ -100,8 +123,12 @@ public:
      * @param text  text to match against
      * @param options  option bits
      * @param start_offset  where to start in the subject string
-     * @param mcontext  points a PCRE2 context
-     * @return See `MatchResult`
+     * @param mcontext  The match context (optional). Pass `nullptr` to use the
+     * default context bounded by `regex_limits`. A supplied context is used as
+     * is.
+     * @return See `MatchResult`. With the default context, the result can be a
+     * `RegexMatchError` with `PCRE2_ERROR_MATCHLIMIT`,
+     * `PCRE2_ERROR_DEPTHLIMIT`, or `PCRE2_ERROR_HEAPLIMIT`.
      */
     [[nodiscard]] MatchResult match(std::string_view text, uint32_t options = 0, size_t start_offset = 0,
             pcre2_match_context *mcontext = nullptr) const;
@@ -111,8 +138,12 @@ public:
      * @param options The regular expression options
      * @param pattern The string to modify
      * @param replace_expression The replace expression
-     * @param match_context The match context (optional)
-     * @return see `RegexReplaceOnceResult`
+     * @param match_context The match context (optional). Pass `nullptr` to use
+     * the default context bounded by `regex_limits`. A supplied context is used
+     * as is.
+     * @return see `RegexReplaceOnceResult`. With the default context, the
+     * result can be a `RegexReplaceError` with `PCRE2_ERROR_MATCHLIMIT`,
+     * `PCRE2_ERROR_DEPTHLIMIT`, or `PCRE2_ERROR_HEAPLIMIT`.
      */
     RegexReplaceOnceResult replace(uint32_t options, std::string_view pattern, std::string_view replace_expression,
             pcre2_match_context *match_context = nullptr) const;
@@ -122,8 +153,12 @@ public:
      * @param options The regular expression options
      * @param pattern The string to modify
      * @param replace_expression The replace expression
-     * @param match_context The match context (optional)
-     * @return see `ReplaceAllResult`
+     * @param match_context The match context (optional). Pass `nullptr` to use
+     * the default context bounded by `regex_limits`. A supplied context is used
+     * as is.
+     * @return see `ReplaceAllResult`. With the default context, the result can
+     * be a `RegexReplaceError` with `PCRE2_ERROR_MATCHLIMIT`,
+     * `PCRE2_ERROR_DEPTHLIMIT`, or `PCRE2_ERROR_HEAPLIMIT`.
      */
     RegexReplaceAllResult replace_all(uint32_t options, std::string pattern, std::string_view replace_expression,
             pcre2_match_context *match_context = nullptr) const;
@@ -145,6 +180,13 @@ class LazyRegex {
 public:
     using MatchResult = std::variant<RegexMatch, RegexNoMatch, RegexCompileError, RegexMatchError>;
 
+    /**
+     * @param txt String representation of the expression
+     * @param options The expression options (optional)
+     * @param compile_context The compile context (optional). Pass `nullptr` to
+     * use the default context bounded by `regex_limits`. A supplied context is
+     * used as is.
+     */
     explicit LazyRegex(std::string txt, uint32_t options = 0, pcre2_compile_context *compile_context = nullptr);
 
     LazyRegex() = default;
@@ -165,8 +207,12 @@ public:
      * @param text  text to match against
      * @param options  option bits
      * @param start_offset  where to start in the subject string
-     * @param mcontext  points a PCRE2 context
-     * @return See `MatchResult`
+     * @param mcontext  The match context (optional). Pass `nullptr` to use the
+     * default context bounded by `regex_limits`. A supplied context is used as
+     * is.
+     * @return See `MatchResult`. With the default context, the result can be a
+     * `RegexMatchError` with `PCRE2_ERROR_MATCHLIMIT`,
+     * `PCRE2_ERROR_DEPTHLIMIT`, or `PCRE2_ERROR_HEAPLIMIT`.
      */
     [[nodiscard]] MatchResult match(std::string_view text, uint32_t options = 0, size_t start_offset = 0,
             pcre2_match_context *mcontext = nullptr) const;

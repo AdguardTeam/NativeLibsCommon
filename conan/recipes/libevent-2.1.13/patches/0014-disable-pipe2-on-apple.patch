@@ -1,0 +1,24 @@
+Subject: [PATCH] Disable pipe2 detection on Apple platforms
+
+CHECK_SYMBOL_EXISTS checks the symbol at compile time. Starting with
+Xcode 26 / iOS Simulator 26.4 SDK the `pipe2` symbol is present in
+libsystem, but `pipe2` is not declared in any system header for the
+deployment targets we use (e.g. iOS 13). Apple Clang now treats implicit
+function declarations as a hard error, so evutil.c fails to compile.
+
+Skip the detection on Apple — libevent already has a `pipe()` fallback
+gated by `#if defined(EVENT__HAVE_PIPE2)`.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 52d28da..7120111 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -505,6 +505,8 @@ else()
+     )
+     if (APPLE)
+         list(APPEND SYMBOLS_TO_CHECK mach_absolute_time)
++        # pipe2 is not declared in any system header for our deployment targets.
++        list(REMOVE_ITEM SYMBOLS_TO_CHECK pipe2)
+     endif()
+ endif()
+ 
