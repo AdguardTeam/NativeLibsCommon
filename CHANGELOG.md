@@ -10,16 +10,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- `libevent` is updated from `2.1.11` to `2.1.13`, and `pcre2` is updated from `10.37` to `10.49`.
-- `ag::Regex` now applies bounded PCRE2 limits when no context is passed.
-- An `ag::Regex` match can now return a match, depth, or heap limit error instead of matching.
-- A caller-supplied PCRE2 context is used unchanged and is not bounded by `regex_limits`.
-
 ### Deprecated
 
 ### Removed
 
 ### Fixed
+
+### Security
+
+## [8.2.4] - 2026-12-14
+
+### Changed
+
+- `libevent` is updated from `2.1.11` to `2.1.13`, and `pcre2` is updated from `10.37` to `10.49`.
+- `ag::Regex` now applies bounded PCRE2 limits when no context is passed.
+- An `ag::Regex` match can now return a match, depth, or heap limit error instead of matching.
+- A caller-supplied PCRE2 context is used unchanged and is not bounded by `regex_limits`.
 
 ### Security
 
@@ -1355,7 +1361,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Introduce Error class
 
-[Unreleased]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.3...HEAD
+[Unreleased]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.4...HEAD
+[8.2.4]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.3...v8.2.4
 [8.2.3]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.2...v8.2.3
 [8.2.2]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.1...v8.2.2
 [8.2.1]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.0...v8.2.1
