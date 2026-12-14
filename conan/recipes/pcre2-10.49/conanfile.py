@@ -1,6 +1,7 @@
 from conan import ConanFile
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
 from conan.tools.files import get, rmdir, copy
+from conan.tools.microsoft import is_msvc
 from conan.errors import ConanInvalidConfiguration
 import os
 
@@ -138,6 +139,10 @@ class PCRE2Conan(ConanFile):
 
     def _lib_name(self, name):
         libname = name
+        # Since 10.45, CMake names static MSVC libraries with a "-static" suffix
+        # to avoid clashing with the import libraries of shared ones.
+        if is_msvc(self) and not self.options.shared:
+            libname += "-static"
         if self.settings.os == "Windows":
             if self.settings.build_type == "Debug":
                 libname += "d"
