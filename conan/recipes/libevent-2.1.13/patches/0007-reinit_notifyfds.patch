@@ -5,7 +5,9 @@ recreate the fds by calling event_reinit(). Retry up to 20 times with a
 100 ms delay (NordVPN issue, see CoreLibs#1082).
 
 Upstream removed the event_reinit() running-loop check, so the separate
-event_reinit_notifyfds() entry point is no longer needed.
+event_reinit_notifyfds() entry point is no longer needed. No source callers
+were found in AdGuard projects, so the exported helper is intentionally
+dropped.
 
 diff --git a/event.c b/event.c
 index a40ad61..b7b5c48 100644

@@ -32,9 +32,9 @@ class PCRE2Conan(ConanFile):
         "build_pcre2_8": True,
         "build_pcre2_16": True,
         "build_pcre2_32": True,
-        "build_pcre2grep": True,
-        "with_zlib": True,
-        "with_bzip2": True,
+        "build_pcre2grep": False,
+        "with_zlib": False,
+        "with_bzip2": False,
         "support_jit": False
     }
 
@@ -61,7 +61,7 @@ class PCRE2Conan(ConanFile):
 
     def requirements(self):
         if self.options.get_safe("with_zlib"):
-            self.requires("zlib/1.2.11")
+            self.requires("zlib/1.3.1")
         if self.options.get_safe("with_bzip2"):
             self.requires("bzip2/1.0.8")
 
@@ -102,26 +102,26 @@ class PCRE2Conan(ConanFile):
         rmdir(self, os.path.join(self.package_folder, "lib", "pkgconfig"))
 
     def package_info(self):
-        self.cpp_info.names["pkg_config"] = "libpcre2"
+        self.cpp_info.set_property("pkg_config_name", "libpcre2")
         if self.options.build_pcre2_8:
             # pcre2-8
-            self.cpp_info.components["pcre2-8"].names["pkg_config"] = "libpcre2-8"
+            self.cpp_info.components["pcre2-8"].set_property("pkg_config_name", "libpcre2-8")
             self.cpp_info.components["pcre2-8"].libs = [self._lib_name("pcre2-8")]
             if not self.options.shared:
                 self.cpp_info.components["pcre2-8"].defines.append("PCRE2_STATIC")
             # pcre2-posix
-            self.cpp_info.components["pcre2-posix"].names["pkg_config"] = "libpcre2-posix"
+            self.cpp_info.components["pcre2-posix"].set_property("pkg_config_name", "libpcre2-posix")
             self.cpp_info.components["pcre2-posix"].libs = [self._lib_name("pcre2-posix")]
             self.cpp_info.components["pcre2-posix"].requires = ["pcre2-8"]
         # pcre2-16
         if self.options.build_pcre2_16:
-            self.cpp_info.components["pcre2-16"].names["pkg_config"] = "libpcre2-16"
+            self.cpp_info.components["pcre2-16"].set_property("pkg_config_name", "libpcre2-16")
             self.cpp_info.components["pcre2-16"].libs = [self._lib_name("pcre2-16")]
             if not self.options.shared:
                 self.cpp_info.components["pcre2-16"].defines.append("PCRE2_STATIC")
         # pcre2-32
         if self.options.build_pcre2_32:
-            self.cpp_info.components["pcre2-32"].names["pkg_config"] = "libpcre2-32"
+            self.cpp_info.components["pcre2-32"].set_property("pkg_config_name", "libpcre2-32")
             self.cpp_info.components["pcre2-32"].libs = [self._lib_name("pcre2-32")]
             if not self.options.shared:
                 self.cpp_info.components["pcre2-32"].defines.append("PCRE2_STATIC")
@@ -129,7 +129,7 @@ class PCRE2Conan(ConanFile):
         if self.options.build_pcre2grep:
             bin_path = os.path.join(self.package_folder, "bin")
             self.output.info("Appending PATH environment variable: {}".format(bin_path))
-            self.env_info.PATH.append(bin_path)
+            self.runenv_info.prepend_path("PATH", bin_path)
             # FIXME: This is a workaround to avoid ConanException. zlib and bzip2
             # are optional requirements of pcre2grep executable, not of any pcre2 lib.
             if self.options.with_zlib:
