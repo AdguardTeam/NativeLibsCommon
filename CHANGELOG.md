@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- Added `zlib` and `zstd` as direct Conan dependencies for RFC 8879 certificate
+- Added `zlib/1.4` and `zstd/1.6.0` as direct Conan dependencies for RFC 8879 certificate
   compression on non-MIPS builds.
 
 ### Deprecated

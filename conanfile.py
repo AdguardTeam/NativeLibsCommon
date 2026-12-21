@@ -36,8 +36,8 @@ class NativeLibsCommon(ConanFile):
             self.requires("openssl/4.0.2@adguard/oss", transitive_headers=True, force=True)
         else:
             self.requires("openssl/boring-2026-05-08@adguard/oss", transitive_headers=True)
-            self.requires("zlib/1.3.2", transitive_headers=True)
-            self.requires("zstd/1.5.6", transitive_headers=True)
+            self.requires("zlib/1.4", transitive_headers=True)
+            self.requires("zstd/1.6.0", transitive_headers=True)
         self.requires("pcre2/10.49@adguard/oss", transitive_headers=True)
 
     def build_requirements(self):
