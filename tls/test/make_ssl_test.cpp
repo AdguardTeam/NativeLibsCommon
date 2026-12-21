@@ -321,9 +321,7 @@ TEST(MakeSsl, CompressedCertificateHandshake) {
         handshake(c, CertificateInput::VALID);
         handshake(c, CertificateInput::TRUNCATED);
         handshake(c, CertificateInput::WRONG_LENGTH);
-        if (c.algorithm == TLSEXT_cert_compression_zlib) {
-            handshake(c, CertificateInput::TRAILING_BYTE);
-        }
+        handshake(c, CertificateInput::TRAILING_BYTE);
     }
 }
 

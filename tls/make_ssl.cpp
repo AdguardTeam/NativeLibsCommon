@@ -350,9 +350,16 @@ static int decompress_cert(SSL *, CRYPTO_BUFFER **out, size_t output_size, const
             return 0;
         }
     } else if constexpr (ALGORITHM == TLSEXT_cert_compression_brotli) {
-        size_t size = output_size;
-        if (BrotliDecoderDecompress(compressed_size, in, &size, data) != BROTLI_DECODER_RESULT_SUCCESS
-                || size != output_size) {
+        // The one-shot decoder does not report unused input after the Brotli stream.
+        UniquePtr<BrotliDecoderState, &BrotliDecoderDestroyInstance> decoder{
+                BrotliDecoderCreateInstance(nullptr, nullptr, nullptr)};
+        if (!decoder) {
+            return 0;
+        }
+        size_t available_in = compressed_size;
+        size_t available_out = output_size;
+        auto result = BrotliDecoderDecompressStream(decoder.get(), &available_in, &in, &available_out, &data, nullptr);
+        if (result != BROTLI_DECODER_RESULT_SUCCESS || available_in != 0 || available_out != 0) {
             return 0;
         }
     } else {
