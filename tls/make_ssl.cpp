@@ -13,6 +13,8 @@
 
 #ifdef OPENSSL_IS_BORINGSSL
 #include <ngtcp2/ngtcp2_crypto_boringssl.h>
+#include <zlib.h>
+#include <zstd.h>
 #else
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #endif
@@ -324,28 +326,69 @@ constexpr uint8_t CHROME_TRUST_ANCHOR_IDS[] = {
         // clang-format on
 };
 
-int DecompressBrotliCert(
-        SSL *ssl, CRYPTO_BUFFER **out, size_t uncompressed_len, const uint8_t *in, size_t in_len) {
-    uint8_t *data;
-    CRYPTO_BUFFER *decompressed = CRYPTO_BUFFER_alloc(&data, uncompressed_len);
-    if (!decompressed) {
-        return 0;
-    }
-
-    size_t output_size = uncompressed_len;
-    if (BROTLI_DECODER_RESULT_SUCCESS != BrotliDecoderDecompress(in_len, in, &output_size, data)
-            || output_size != uncompressed_len) {
-        CRYPTO_BUFFER_free(decompressed);
-        return 0;
-    }
-
-    *out = decompressed;
-    return 1;
-}
-
 #endif // OPENSSL_IS_BORINGSSL
 
 } // namespace
+
+#ifdef OPENSSL_IS_BORINGSSL
+// RFC 8879. The pinned BoringSSL only defines constants for zlib and Brotli.
+constexpr uint16_t CERT_COMPRESSION_ZSTD = 3;
+
+template <uint16_t ALGORITHM>
+static int decompress_cert(SSL *, CRYPTO_BUFFER **out, size_t output_size, const uint8_t *in, size_t compressed_size) {
+    uint8_t *data;
+    bssl::UniquePtr<CRYPTO_BUFFER> buffer(CRYPTO_BUFFER_alloc(&data, output_size));
+    if (!buffer) {
+        return 0;
+    }
+
+    if constexpr (ALGORITHM == TLSEXT_cert_compression_zlib) {
+        // Both lengths are bounded by the 24-bit TLS handshake length.
+        uLongf size = (uLongf) output_size;
+        uLong consumed = (uLong) compressed_size;
+        if (uncompress2(data, &size, in, &consumed) != Z_OK || size != output_size || consumed != compressed_size) {
+            return 0;
+        }
+    } else if constexpr (ALGORITHM == TLSEXT_cert_compression_brotli) {
+        size_t size = output_size;
+        if (BrotliDecoderDecompress(compressed_size, in, &size, data) != BROTLI_DECODER_RESULT_SUCCESS
+                || size != output_size) {
+            return 0;
+        }
+    } else {
+        static_assert(ALGORITHM == CERT_COMPRESSION_ZSTD);
+        size_t size = ZSTD_decompress(data, output_size, in, compressed_size);
+        if (ZSTD_isError(size) || size != output_size) {
+            return 0;
+        }
+    }
+
+    *out = buffer.release();
+    return 1;
+}
+
+template <uint16_t ALGORITHM>
+static bool add_cert_compression(SSL_CTX *ctx) {
+    return SSL_CTX_add_cert_compression_alg(ctx, ALGORITHM, nullptr, decompress_cert<ALGORITHM>) == 1;
+}
+
+// BoringSSL serializes the algorithms in registration order.
+static bool configure_cert_compression(SSL_CTX *ctx, TlsClientProfile profile) {
+    if (is_chrome_profile(profile)) {
+        return add_cert_compression<TLSEXT_cert_compression_brotli>(ctx);
+    }
+    if (profile == TlsClientProfile::SAFARI) {
+        return add_cert_compression<TLSEXT_cert_compression_zlib>(ctx);
+    }
+    if (profile == TlsClientProfile::FIREFOX) {
+        return add_cert_compression<TLSEXT_cert_compression_zlib>(ctx)
+                && add_cert_compression<TLSEXT_cert_compression_brotli>(ctx)
+                && add_cert_compression<CERT_COMPRESSION_ZSTD>(ctx);
+    }
+    return true;
+}
+
+#endif // OPENSSL_IS_BORINGSSL
 
 std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
     TlsClientProfile profile = params.profile;
@@ -373,12 +416,8 @@ std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
 
 // Mimic a browser's ClientHello if we are using BoringSSL.
 #ifdef OPENSSL_IS_BORINGSSL
-    if (browser) {
-        if (SSL_CTX_add_cert_compression_alg(ctx.get(), TLSEXT_cert_compression_brotli, nullptr,
-                    DecompressBrotliCert)
-                != 1) {
-            return "Failed to add certificate compression algorithm";
-        }
+    if (!configure_cert_compression(ctx.get(), profile)) {
+        return "Failed to add certificate compression algorithm";
     }
 
     // Chrome permutes ClientHello extensions; the other profiles keep a fixed order.

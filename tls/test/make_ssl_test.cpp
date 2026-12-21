@@ -11,7 +11,10 @@
 #include <vector>
 
 #include <openssl/bio.h>
+#include <openssl/bytestring.h>
 #include <openssl/ssl.h>
+#include <zlib.h>
+#include <zstd.h>
 
 #include "common/tls/make_ssl.h"
 
@@ -152,6 +155,89 @@ TEST(MakeSsl, ParsedClientHelloFields) {
         EXPECT_EQ(c.groups, ag::tls::test::without_grease(hello->supported_groups)) << c.name;
         EXPECT_EQ(c.key_share_groups, ag::tls::test::without_grease(hello->key_share_groups)) << c.name;
         EXPECT_EQ(c.supported_versions, ag::tls::test::without_grease(hello->supported_versions)) << c.name;
+    }
+}
+
+TEST(MakeSsl, CertificateCompression) {
+    using Profile = ag::tls::TlsClientProfile;
+    struct Case {
+        Profile profile;
+        std::vector<uint16_t> algorithms;
+    };
+    const Case cases[] = {
+            {Profile::CHROME, {2}},
+            {Profile::CHROME_CANARY, {2}},
+            {Profile::SAFARI, {1}},
+            {Profile::FIREFOX, {1, 2, 3}},
+            {Profile::OKHTTP, {}},
+            {Profile::OPENSSL_DEFAULT, {}},
+            {Profile::BORINGSSL_DEFAULT, {}},
+    };
+    for (const auto &c : cases) {
+        SCOPED_TRACE((int) c.profile);
+        auto record = build_client_hello(c.profile);
+        auto hello = ag::tls::test::parse_client_hello({record.data(), record.size()}, false);
+        ASSERT_TRUE(hello);
+        EXPECT_EQ(std::ranges::count(hello->extensions, TLSEXT_TYPE_cert_compression), c.algorithms.empty() ? 0 : 1);
+        EXPECT_EQ(hello->cert_compression, c.algorithms);
+    }
+}
+
+// Offer just one compressor on the server and verify that the handshake actually uses it.
+template <uint16_t ALGORITHM>
+static int compress_cert(SSL *ssl, CBB *out, const uint8_t *in, size_t in_len) {
+    *(bool *) SSL_get_app_data(ssl) = true;
+    if constexpr (ALGORITHM == TLSEXT_cert_compression_zlib) {
+        uLongf size = compressBound(in_len);
+        std::vector<uint8_t> data(size);
+        return compress(data.data(), &size, in, in_len) == Z_OK && CBB_add_bytes(out, data.data(), size);
+    } else {
+        std::vector<uint8_t> data(ZSTD_compressBound(in_len));
+        size_t size = ZSTD_compress(data.data(), data.size(), in, in_len, ZSTD_CLEVEL_DEFAULT);
+        return !ZSTD_isError(size) && CBB_add_bytes(out, data.data(), size);
+    }
+}
+
+TEST(MakeSsl, CompressedCertificateHandshake) {
+    using Profile = ag::tls::TlsClientProfile;
+    constexpr uint16_t ZSTD_ID = 3;
+    struct Case {
+        Profile profile;
+        uint16_t algorithm;
+        ssl_cert_compression_func_t compress;
+    };
+    const Case cases[] = {
+            {Profile::SAFARI, TLSEXT_cert_compression_zlib, compress_cert<TLSEXT_cert_compression_zlib>},
+            {Profile::FIREFOX, ZSTD_ID, compress_cert<ZSTD_ID>},
+    };
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.algorithm);
+        bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_server_method()));
+        ASSERT_TRUE(ctx);
+        ASSERT_TRUE(SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION));
+        ASSERT_TRUE(SSL_CTX_use_certificate_file(
+                ctx.get(), CLIENTHELLO_TEST_DATA_DIR "/clienthello_test_cert.pem", SSL_FILETYPE_PEM));
+        ASSERT_TRUE(SSL_CTX_use_PrivateKey_file(
+                ctx.get(), CLIENTHELLO_TEST_DATA_DIR "/clienthello_test_key.pem", SSL_FILETYPE_PEM));
+        ASSERT_TRUE(SSL_CTX_add_cert_compression_alg(ctx.get(), c.algorithm, c.compress, nullptr));
+        bool compressed = false;
+        bssl::UniquePtr<SSL> server(SSL_new(ctx.get()));
+        ASSERT_TRUE(server);
+        SSL_set_app_data(server.get(), &compressed);
+        auto result = ag::tls::make_ssl({.profile = c.profile});
+        ASSERT_TRUE(std::holds_alternative<ag::tls::SslPtr>(result));
+        SSL *client = std::get<ag::tls::SslPtr>(result).get();
+        BIO *client_io = nullptr;
+        BIO *server_io = nullptr;
+        ASSERT_TRUE(BIO_new_bio_pair(&client_io, 0, &server_io, 0));
+        SSL_set_bio(client, client_io, client_io);
+        SSL_set_bio(server.get(), server_io, server_io);
+
+        ASSERT_EQ(SSL_get_error(client, SSL_connect(client)), SSL_ERROR_WANT_READ);
+        ASSERT_EQ(SSL_get_error(server.get(), SSL_accept(server.get())), SSL_ERROR_WANT_READ);
+        ASSERT_TRUE(compressed);
+        ASSERT_EQ(SSL_connect(client), 1);
+        ASSERT_EQ(SSL_accept(server.get()), 1);
     }
 }
 

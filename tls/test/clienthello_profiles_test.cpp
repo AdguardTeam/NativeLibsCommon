@@ -69,6 +69,7 @@ struct ClientHelloView {
     std::vector<uint16_t> extensions;
     std::vector<uint16_t> groups;
     std::vector<uint16_t> sigalgs;
+    std::vector<uint16_t> cert_compression;
     std::vector<uint16_t> supported_versions;
     std::vector<uint16_t> key_share_groups;
     std::vector<std::string> alpn;
@@ -136,6 +137,7 @@ static ClientHelloView clean_client_hello(const ag::tls::test::ClientHello &pars
     hello.extensions = without_grease_and_padding(parsed.extensions);
     hello.groups = without_grease(parsed.supported_groups);
     hello.sigalgs = without_grease(parsed.signature_algorithms);
+    hello.cert_compression = parsed.cert_compression;
     hello.supported_versions = without_grease(parsed.supported_versions);
     hello.key_share_groups = without_grease(parsed.key_share_groups);
     hello.alpn = parsed.alpn_protocols;
@@ -421,6 +423,8 @@ static std::string diff_client_hellos(const ClientHelloView &actual, std::string
     out += diff_sequence("supported groups", actual.groups, actual_name, expected.groups, expected_name, group_name);
     out += diff_sequence(
             "signature algorithms", actual.sigalgs, actual_name, expected.sigalgs, expected_name, sigalg_name);
+    out += diff_sequence("compress_certificate", actual.cert_compression, actual_name, expected.cert_compression,
+            expected_name, to_hex);
     out += diff_sequence("supported versions", actual.supported_versions, actual_name, expected.supported_versions,
             expected_name, to_hex);
     out += diff_sequence("key share groups", actual.key_share_groups, actual_name, expected.key_share_groups,
@@ -564,12 +568,13 @@ static void append_artifact(const std::string &name, const std::string &text) {
 
 static std::string describe_client_hello(const ClientHelloView &hello, const std::string &ja4) {
     return ag::format("ja4: {}\nsni: {}\ncipher_suites: {}\nextensions: {}\nsupported_groups: {}\n"
-                      "signature_algorithms: {}\nsupported_versions: {}\nkey_share_groups: {}\nalpn: {}\n",
+                      "signature_algorithms: {}\ncompress_certificate: {}\nsupported_versions: {}\nkey_share_groups: "
+                      "{}\nalpn: {}\n",
             ja4, hello.sni.empty() ? std::string_view("(none)") : std::string_view(hello.sni),
             format_sequence(hello.cipher_suites, cipher_name), format_sequence(hello.extensions, extension_name),
             format_sequence(hello.groups, group_name), format_sequence(hello.sigalgs, sigalg_name),
-            format_sequence(hello.supported_versions, to_hex), format_sequence(hello.key_share_groups, group_name),
-            format_alpn(hello.alpn));
+            format_sequence(hello.cert_compression, to_hex), format_sequence(hello.supported_versions, to_hex),
+            format_sequence(hello.key_share_groups, group_name), format_alpn(hello.alpn));
 }
 
 static std::string ja4_of(const std::vector<uint8_t> &record) {
@@ -1075,8 +1080,8 @@ static void check_browser(const BrowserSpec &browser) {
 
     // JA4 is the compatibility criterion for the fields it hashes: the cipher suite set, the
     // extension set and the signature algorithms. It does not hash the group lists or the
-    // supported versions, so assert those separately. It also sorts the extension types, so
-    // assert the Firefox wire order explicitly.
+    // full supported versions or certificate compression lists, so assert those separately. It also sorts the extension
+    // types, so assert the Firefox wire order explicitly.
     //
     // An empty fingerprint means that `ag::ja4::compute` rejected the bytes. Two empty strings
     // compare equal, so assert them first or the test passes without checking anything.
@@ -1085,6 +1090,7 @@ static void check_browser(const BrowserSpec &browser) {
 
     EXPECT_EQ(browser_hello.groups, profile_hello.groups) << diff;
     EXPECT_EQ(browser_hello.key_share_groups, profile_hello.key_share_groups) << diff;
+    EXPECT_EQ(browser_hello.cert_compression, profile_hello.cert_compression) << diff;
     EXPECT_EQ(browser_hello.supported_versions, profile_hello.supported_versions) << diff;
     if (browser.profile == TlsClientProfile::FIREFOX) {
         EXPECT_EQ(browser_hello.extensions, profile_hello.extensions) << diff;
@@ -1177,6 +1183,7 @@ TEST(ClientHelloProfiles, MismatchDiffIsReported) {
             "cipher suites",
             "extensions",
             "supported groups",
+            "compress_certificate",
             "signature algorithms",
     };
     for (const char *section : expected_sections) {

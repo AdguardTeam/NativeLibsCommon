@@ -305,22 +305,21 @@ static int ext_sigalgs_parse(Parser *parser, const uint8_t *data, size_t len) {
     return TLS_RDONE;
 }
 
-/** Get the list of supported versions. Return TLS_RDONE on success;  <=0 on error. */
-static int ext_suppvers_parse(Parser *parser, const uint8_t *data, size_t len) {
+/** Parse a byte-length-prefixed list of 16-bit values. Return TLS_RDONE on success;  <=0 on error. */
+static int parse_u16_list(std::vector<uint16_t> &values, const uint8_t *data, size_t len) {
     const uint8_t *end = data + len;
     int size = datalen8(data, end);
-    if (size < 0) {
+    if (size <= 0 || (size_t) size + 1 != len) {
         return 0;
     }
     data += 1;
-    end = data + size;
 
     while (data != end) {
-        int ver = read_u16(data, end);
-        if (ver < 0) {
+        int value = read_u16(data, end);
+        if (value < 0) {
             return 0;
         }
-        parser->hello.supported_versions.emplace_back((uint16_t) ver);
+        values.emplace_back((uint16_t) value);
         data += 2;
     }
 
@@ -401,8 +400,11 @@ static int ext_parse(Parser *parser, U8View &data) {
     case EXT_ALPN:
         r = ext_alpn_parse(parser, ext->data, n);
         break;
+    case EXT_CERT_COMPRESSION:
+        r = parse_u16_list(parser->hello.cert_compression, ext->data, n);
+        break;
     case EXT_SUPPORTED_VERSIONS:
-        r = ext_suppvers_parse(parser, ext->data, n);
+        r = parse_u16_list(parser->hello.supported_versions, ext->data, n);
         break;
     case EXT_KEY_SHARE:
         r = ext_key_share_parse(parser, ext->data, n);

@@ -16,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed the certificate compression algorithms advertised in ClientHello. The Safari
+  profile now offers only zlib, and Firefox offers zlib, Brotli, and Zstandard in that order.
+
 ### Security
 
 ## [8.2.4] - 2026-12-14

@@ -61,15 +61,16 @@ For each browser the test does the following:
    list. The list is deliberately not the browser's list, so an ALPN
    difference shows up in the diff.
 6. Compares the two JA4 fingerprints.
-7. Asserts the supported groups, key share groups and supported versions
-   separately, because JA4 ignores the group lists and only takes the
-   highest supported version into account. For Firefox it also asserts
-   the extension wire order, because JA4 sorts the extension types before
-   hashing.
+7. Checks supported groups, key share groups, supported versions and
+   certificate compression algorithms in wire order. JA4 ignores the group
+   and compression lists and uses only the highest supported version.
+   For Firefox the test also checks the extension wire order because JA4
+   sorts extension types before hashing.
 
 The test fails when JA4 differs, or when the supported groups, key share
-groups or supported versions differ, including their wire order. It also
-fails when the Firefox extension order differs. JA4 hashes the cipher
+groups, supported versions or certificate compression algorithms differ,
+including their wire order. It also fails when the Firefox extension order
+differs. JA4 hashes the cipher
 suite set, the extension set and the signature algorithms, and it takes
 the first and last character of the first ALPN protocol. A difference in
 the cipher suite order or in the ALPN list beyond the first protocol is
@@ -131,12 +132,13 @@ local experiment. Then do the following:
    The key-share groups follow the `groups_for()` order, except where a profile
    pins an explicit list (`FIREFOX` sets `FIREFOX_KEY_SHARES` in `make_ssl()`).
 3. Run `make PRESET=clang-debug test-clienthello` again until the JA4
-   fingerprints and the supported groups, key share groups and supported
-   versions match.
+   fingerprints, supported groups, key share groups, supported versions
+   and certificate compression algorithms match.
 4. Update the expected values in `tls/test/make_ssl_test.cpp`:
    - the JA4 fingerprints in `MakeSsl.Ja4Profiles`;
    - the groups, key-share groups and supported versions in
-     `MakeSsl.ParsedClientHelloFields`.
+     `MakeSsl.ParsedClientHelloFields`
+   - the certificate compression algorithms in `MakeSsl.CertificateCompression`.
    The test prints the JA4 values, and they are also in
    `ja4-browsers.txt`.
 5. Run `make test` to check the unit tests.
