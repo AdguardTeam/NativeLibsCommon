@@ -11,15 +11,53 @@
 #include <vector>
 
 #include <openssl/bio.h>
-#include <openssl/bytestring.h>
 #include <openssl/ssl.h>
+
+#ifdef OPENSSL_IS_BORINGSSL
+#include <brotli/encode.h>
+#include <openssl/bytestring.h>
+#include <openssl/err.h>
 #include <zlib.h>
 #include <zstd.h>
+#endif
 
 #include "common/tls/make_ssl.h"
 
 #include "client_hello.h"
 #include "ja4.h"
+
+// A truncated handshake message must be rejected. The record has a 4-byte handshake header
+// that declares a 38-byte body, but the record carries only 35 body bytes.
+TEST(MakeSsl, RejectsTruncatedClientHello) {
+    // TLS record: handshake, TLS 1.2, 39 bytes; ClientHello declares 38 body bytes.
+    std::vector<uint8_t> record = {0x16, 0x03, 0x03, 0x00, 0x27, 0x01, 0x00, 0x00, 0x26};
+    record.resize(record.size() + 35, 0);
+    EXPECT_FALSE(ag::tls::test::parse_client_hello({record.data(), record.size()}, false).has_value());
+    EXPECT_TRUE(ag::ja4::compute({record.data(), record.size()}, false).empty());
+}
+
+TEST(MakeSsl, RejectsMalformedCertificateCompression) {
+    // Keep the enclosing handshake and extension lengths valid so only the list parser can reject the input.
+    auto parse = [](std::vector<uint8_t> body) {
+        auto len = (uint8_t) body.size();
+        std::vector<uint8_t> hello = {1, 0, 0, (uint8_t) (47 + len), 3, 3};
+        hello.resize(hello.size() + 32, 0); // Client random
+        hello.insert(hello.end(),
+                {0, 0, 2, 0x13, 1, 1, 0, // Empty session ID, one cipher, null compression
+                        0, (uint8_t) (4 + len), 0, 27, 0, len});
+        hello.insert(hello.end(), body.begin(), body.end());
+        return ag::tls::test::parse_client_hello({hello.data(), hello.size()}, true);
+    };
+    ASSERT_TRUE(parse({2, 0, 1}));
+    EXPECT_FALSE(parse({}));
+    EXPECT_FALSE(parse({0}));
+    EXPECT_FALSE(parse({1, 0}));
+    EXPECT_FALSE(parse({4, 0, 1}));
+    EXPECT_FALSE(parse({2, 0, 1, 0, 2}));
+}
+
+// Only BoringSSL builds implement the browser profiles.
+#ifdef OPENSSL_IS_BORINGSSL
 
 // Build the ClientHello bytes (the first TLS record) for the given profile.
 static std::vector<uint8_t> build_client_hello(ag::tls::TlsClientProfile profile, const char *sni = "example.org") {
@@ -183,19 +221,50 @@ TEST(MakeSsl, CertificateCompression) {
     }
 }
 
-// Offer just one compressor on the server and verify that the handshake actually uses it.
+enum class CertificateInput { VALID, TRUNCATED, WRONG_LENGTH, TRAILING_BYTE };
+
+struct CompressionState {
+    CertificateInput input;
+    bool called = false;
+};
+
+// BoringSSL writes the original length into CompressedCertificate before calling the compressor.
 template <uint16_t ALGORITHM>
 static int compress_cert(SSL *ssl, CBB *out, const uint8_t *in, size_t in_len) {
-    *(bool *) SSL_get_app_data(ssl) = true;
-    if constexpr (ALGORITHM == TLSEXT_cert_compression_zlib) {
-        uLongf size = compressBound(in_len);
-        std::vector<uint8_t> data(size);
-        return compress(data.data(), &size, in, in_len) == Z_OK && CBB_add_bytes(out, data.data(), size);
-    } else {
-        std::vector<uint8_t> data(ZSTD_compressBound(in_len));
-        size_t size = ZSTD_compress(data.data(), data.size(), in, in_len, ZSTD_CLEVEL_DEFAULT);
-        return !ZSTD_isError(size) && CBB_add_bytes(out, data.data(), size);
+    auto *state = static_cast<CompressionState *>(SSL_get_app_data(ssl));
+    state->called = true;
+    if (state->input == CertificateInput::WRONG_LENGTH) {
+        // Produce a valid stream that decodes to one byte less than advertised.
+        --in_len;
     }
+    std::vector<uint8_t> data;
+    size_t size;
+    if constexpr (ALGORITHM == TLSEXT_cert_compression_zlib) {
+        uLongf len = compressBound((uLong) in_len);
+        data.resize(len);
+        if (compress(data.data(), &len, in, (uLong) in_len) != Z_OK) {
+            return 0;
+        }
+        size = len;
+    } else if constexpr (ALGORITHM == TLSEXT_cert_compression_brotli) {
+        size = BrotliEncoderMaxCompressedSize(in_len);
+        data.resize(size);
+        if (!BrotliEncoderCompress(BROTLI_DEFAULT_QUALITY, BROTLI_DEFAULT_WINDOW, BROTLI_MODE_GENERIC, in_len, in,
+                    &size, data.data())) {
+            return 0;
+        }
+    } else {
+        data.resize(ZSTD_compressBound(in_len));
+        size = ZSTD_compress(data.data(), data.size(), in, in_len, ZSTD_CLEVEL_DEFAULT);
+        if (ZSTD_isError(size)) {
+            return 0;
+        }
+    }
+    if (state->input == CertificateInput::TRUNCATED) {
+        --size;
+    }
+    return CBB_add_bytes(out, data.data(), size)
+            && (state->input != CertificateInput::TRAILING_BYTE || CBB_add_u8(out, 0));
 }
 
 TEST(MakeSsl, CompressedCertificateHandshake) {
@@ -208,10 +277,12 @@ TEST(MakeSsl, CompressedCertificateHandshake) {
     };
     const Case cases[] = {
             {Profile::SAFARI, TLSEXT_cert_compression_zlib, compress_cert<TLSEXT_cert_compression_zlib>},
+            {Profile::CHROME, TLSEXT_cert_compression_brotli, compress_cert<TLSEXT_cert_compression_brotli>},
             {Profile::FIREFOX, ZSTD_ID, compress_cert<ZSTD_ID>},
     };
-    for (const auto &c : cases) {
+    auto handshake = [](const Case &c, CertificateInput input) {
         SCOPED_TRACE(c.algorithm);
+        SCOPED_TRACE((int) input);
         bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_server_method()));
         ASSERT_TRUE(ctx);
         ASSERT_TRUE(SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION));
@@ -220,10 +291,10 @@ TEST(MakeSsl, CompressedCertificateHandshake) {
         ASSERT_TRUE(SSL_CTX_use_PrivateKey_file(
                 ctx.get(), CLIENTHELLO_TEST_DATA_DIR "/clienthello_test_key.pem", SSL_FILETYPE_PEM));
         ASSERT_TRUE(SSL_CTX_add_cert_compression_alg(ctx.get(), c.algorithm, c.compress, nullptr));
-        bool compressed = false;
+        CompressionState state{input};
         bssl::UniquePtr<SSL> server(SSL_new(ctx.get()));
         ASSERT_TRUE(server);
-        SSL_set_app_data(server.get(), &compressed);
+        SSL_set_app_data(server.get(), &state);
         auto result = ag::tls::make_ssl({.profile = c.profile});
         ASSERT_TRUE(std::holds_alternative<ag::tls::SslPtr>(result));
         SSL *client = std::get<ag::tls::SslPtr>(result).get();
@@ -235,20 +306,25 @@ TEST(MakeSsl, CompressedCertificateHandshake) {
 
         ASSERT_EQ(SSL_get_error(client, SSL_connect(client)), SSL_ERROR_WANT_READ);
         ASSERT_EQ(SSL_get_error(server.get(), SSL_accept(server.get())), SSL_ERROR_WANT_READ);
-        ASSERT_TRUE(compressed);
-        ASSERT_EQ(SSL_connect(client), 1);
-        ASSERT_EQ(SSL_accept(server.get()), 1);
+        ASSERT_TRUE(state.called);
+        int result_code = SSL_connect(client);
+        if (input == CertificateInput::VALID) {
+            ASSERT_EQ(result_code, 1);
+            ASSERT_EQ(SSL_accept(server.get()), 1);
+        } else {
+            ASSERT_EQ(SSL_get_error(client, result_code), SSL_ERROR_SSL);
+            EXPECT_EQ(ERR_GET_REASON(ERR_peek_error()), SSL_R_CERT_DECOMPRESSION_FAILED);
+            ERR_clear_error();
+        }
+    };
+    for (const auto &c : cases) {
+        handshake(c, CertificateInput::VALID);
+        handshake(c, CertificateInput::TRUNCATED);
+        handshake(c, CertificateInput::WRONG_LENGTH);
+        if (c.algorithm == TLSEXT_cert_compression_zlib) {
+            handshake(c, CertificateInput::TRAILING_BYTE);
+        }
     }
-}
-
-// A truncated handshake message must be rejected. The record has a 4-byte handshake header
-// that declares a 38-byte body, but the record carries only 35 body bytes.
-TEST(MakeSsl, RejectsTruncatedClientHello) {
-    // TLS record: handshake, TLS 1.2, 39 bytes; ClientHello declares 38 body bytes.
-    std::vector<uint8_t> record = {0x16, 0x03, 0x03, 0x00, 0x27, 0x01, 0x00, 0x00, 0x26};
-    record.resize(record.size() + 35, 0);
-    EXPECT_FALSE(ag::tls::test::parse_client_hello({record.data(), record.size()}, false).has_value());
-    EXPECT_TRUE(ag::ja4::compute({record.data(), record.size()}, false).empty());
 }
 
 // Returns the body of the first ClientHello extension of |type| for |profile|, or nullopt if the
@@ -397,3 +473,5 @@ TEST(MakeSsl, ExtensionOrder) {
     };
     EXPECT_EQ(openssl_expected, client_hello_extensions(ag::tls::TlsClientProfile::OPENSSL_DEFAULT));
 }
+
+#endif // OPENSSL_IS_BORINGSSL

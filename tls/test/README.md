@@ -128,6 +128,10 @@ local experiment. Then do the following:
    - the min/max protocol versions (`SSL_set_min_proto_version()` and
      `SSL_set_max_proto_version()`);
    - the extension order in `extension_order_for()`;
+   - certificate compression in `configure_cert_compression()`. BoringSSL
+     advertises algorithms in registration order. For a new algorithm,
+     add its decompressor and update the dependencies in `conanfile.py`
+     and `tls/CMakeLists.txt`.
    - the profile-specific blocks in `make_ssl()`.
    The key-share groups follow the `groups_for()` order, except where a profile
    pins an explicit list (`FIREFOX` sets `FIREFOX_KEY_SHARES` in `make_ssl()`).
@@ -137,7 +141,7 @@ local experiment. Then do the following:
 4. Update the expected values in `tls/test/make_ssl_test.cpp`:
    - the JA4 fingerprints in `MakeSsl.Ja4Profiles`;
    - the groups, key-share groups and supported versions in
-     `MakeSsl.ParsedClientHelloFields`
+     `MakeSsl.ParsedClientHelloFields`.
    - the certificate compression algorithms in `MakeSsl.CertificateCompression`.
    The test prints the JA4 values, and they are also in
    `ja4-browsers.txt`.
