@@ -137,9 +137,8 @@ local experiment. Then do the following:
    - the min/max protocol versions (`SSL_set_min_proto_version()` and
      `SSL_set_max_proto_version()`);
    - the extension order in `extension_order_for()`;
-   - TLS 1.3 cipher order and Firefox ECH padding in the BoringSSL recipe
-     patch `23_browser_client_hello.patch`. Export the recipe again after
-     editing it.
+   - TLS 1.3 cipher order and Firefox ECH GREASE options in `make_ssl()`.
+     The setters come from `23_client_hello_options.patch`.
    - certificate compression in `configure_cert_compression()`. BoringSSL
      advertises algorithms in registration order. For a new algorithm,
      add its decompressor and update the dependencies in `conanfile.py`

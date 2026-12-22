@@ -62,6 +62,17 @@ TEST(MakeSsl, RejectsMalformedCertificateCompression) {
 
 static constexpr uint8_t HTTP_ALPN[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
 
+static std::vector<uint8_t> read_client_hello(SSL *ssl) {
+    // Drive the handshake against an in-memory BIO and read out the ClientHello bytes.
+    SSL_set0_wbio(ssl, BIO_new(BIO_s_mem()));
+    SSL_connect(ssl);
+    std::vector<uint8_t> hello(UINT16_MAX);
+    int n = BIO_read(SSL_get_wbio(ssl), hello.data(), (int) hello.size());
+    EXPECT_GT(n, 0);
+    hello.resize(n > 0 ? (size_t) n : 0);
+    return hello;
+}
+
 // Build the ClientHello bytes (the first TLS record) for the given profile.
 static std::vector<uint8_t> build_client_hello(ag::tls::TlsClientProfile profile, const char *sni = "example.org") {
     ag::tls::SslInitParameters params;
@@ -81,14 +92,7 @@ static std::vector<uint8_t> build_client_hello(ag::tls::TlsClientProfile profile
     }
     ag::tls::SslPtr ssl = std::move(std::get<ag::tls::SslPtr>(r));
 
-    // Drive the handshake against an in-memory BIO and read out the ClientHello bytes.
-    SSL_set0_wbio(ssl.get(), BIO_new(BIO_s_mem()));
-    SSL_connect(ssl.get());
-    std::vector<uint8_t> hello(UINT16_MAX);
-    int n = BIO_read(SSL_get_wbio(ssl.get()), hello.data(), (int) hello.size());
-    EXPECT_GT(n, 0);
-    hello.resize(n > 0 ? (size_t) n : 0);
-    return hello;
+    return read_client_hello(ssl.get());
 }
 
 // Build a ClientHello for the given profile and return its JA4 fingerprint.
@@ -195,6 +199,36 @@ TEST(MakeSsl, ParsedClientHelloFields) {
         EXPECT_EQ(c.key_share_groups, ag::tls::test::without_grease(hello->key_share_groups)) << c.name;
         EXPECT_EQ(c.supported_versions, ag::tls::test::without_grease(hello->supported_versions)) << c.name;
     }
+}
+
+TEST(MakeSsl, ClientHelloOptions) {
+    ag::tls::SslInitParameters params;
+    params.profile = ag::tls::TlsClientProfile::BORINGSSL_DEFAULT;
+    auto result = ag::tls::make_ssl(params);
+    ASSERT_TRUE(std::holds_alternative<ag::tls::SslPtr>(result));
+    SSL *ssl = std::get<ag::tls::SslPtr>(result).get();
+
+    // Exercise a different permutation and size from either browser profile.
+    constexpr uint16_t ORDER[] = {0x1303, 0x1302, 0x1301};
+    constexpr uint16_t DUPLICATE[] = {0x1301, 0x1301, 0x1302};
+    constexpr uint16_t LEGACY[] = {0x1301, 0x1302, 0xc02f};
+    ASSERT_TRUE(SSL_set_tls13_cipher_order(ssl, ORDER, std::size(ORDER)));
+    EXPECT_FALSE(SSL_set_tls13_cipher_order(ssl, ORDER, 2));
+    EXPECT_FALSE(SSL_set_tls13_cipher_order(ssl, DUPLICATE, std::size(DUPLICATE)));
+    EXPECT_FALSE(SSL_set_tls13_cipher_order(ssl, LEGACY, std::size(LEGACY)));
+    SSL_set_enable_ech_grease(ssl, 1);
+    ASSERT_TRUE(SSL_set_ech_grease_options(ssl, 256, 0));
+    EXPECT_FALSE(SSL_set_ech_grease_options(ssl, UINT16_MAX, 0));
+
+    auto record = read_client_hello(ssl);
+    auto hello = ag::tls::test::parse_client_hello({record.data(), record.size()}, false);
+    ASSERT_TRUE(hello);
+    ASSERT_GE(hello->cipher_suites.size(), std::size(ORDER));
+    EXPECT_TRUE(std::equal(std::begin(ORDER), std::end(ORDER), hello->cipher_suites.begin()));
+    auto ech = std::ranges::find(
+            hello->extension_details, TLSEXT_TYPE_encrypted_client_hello, &ag::tls::test::Extension::type);
+    ASSERT_NE(ech, hello->extension_details.end());
+    EXPECT_EQ(ech->data.size(), 42 + 256 + 16); // Header, synthetic inner hello and AEAD tag.
 }
 
 // Fresh TCP records for localhost with h2 and http/1.1, captured on macOS in December 2026.

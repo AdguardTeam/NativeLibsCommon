@@ -36,10 +36,7 @@ bool is_browser_profile(TlsClientProfile p) {
 
 #ifdef OPENSSL_IS_BORINGSSL
 
-// Per-profile TLS 1.2 cipher list. The TLS 1.3 suites are always offered by BoringSSL, so only the
-// legacy TLS 1.2 suites are listed here. JA4 sorts the cipher list before hashing, so order does not
-// move the JA4 — but JA3 and byte-exact comparison do see it, so each list is kept in its reference
-// client's own order rather than a tidied one.
+// BoringSSL advertises TLS 1.3 suites separately. JA4 sorts cipher IDs, but JA3 preserves their wire order.
 const char *cipher_list_for(TlsClientProfile profile) {
     // clang-format off
     // Enumerated explicitly (rather than an "ALL:!…" filter) so the fingerprint stays
@@ -495,15 +492,26 @@ std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
 #ifdef OPENSSL_IS_BORINGSSL
     if (profile != TlsClientProfile::BORINGSSL_DEFAULT) {
         // Keep QUIC on its existing TLS 1.3 defaults.
-        if (!quic && profile == TlsClientProfile::FIREFOX) {
-            SSL_set_client_hello_style(ssl.get(), ssl_client_hello_firefox);
-        } else if (!quic && profile == TlsClientProfile::SAFARI) {
-            SSL_set_client_hello_style(ssl.get(), ssl_client_hello_safari);
+        if (!quic && (profile == TlsClientProfile::FIREFOX || profile == TlsClientProfile::SAFARI)) {
+            static constexpr uint16_t FIREFOX_ORDER[] = {
+                    SSL_CIPHER_AES_128_GCM_SHA256, SSL_CIPHER_CHACHA20_POLY1305_SHA256, SSL_CIPHER_AES_256_GCM_SHA384};
+            static constexpr uint16_t SAFARI_ORDER[] = {
+                    SSL_CIPHER_AES_256_GCM_SHA384, SSL_CIPHER_CHACHA20_POLY1305_SHA256, SSL_CIPHER_AES_128_GCM_SHA256};
+            const auto &order = profile == TlsClientProfile::FIREFOX ? FIREFOX_ORDER : SAFARI_ORDER;
+            if (!SSL_set_tls13_cipher_order(ssl.get(), order, std::size(order))) {
+                return "Failed to set TLS 1.3 cipher order";
+            }
         }
 
         // ECH GREASE: sent by Chrome and Firefox.
         if (is_chrome_profile(profile) || profile == TlsClientProfile::FIREFOX) {
             SSL_set_enable_ech_grease(ssl.get(), 1);
+            // Firefox 162 pads the synthetic inner hello to 224 bytes for typical hostnames.
+            // NSS randomly advertises AES-128-GCM or ChaCha20-Poly1305 in the dummy ECH extension.
+            if (!quic && profile == TlsClientProfile::FIREFOX
+                    && !SSL_set_ech_grease_options(ssl.get(), 224, /*random_aead=*/1)) {
+                return "Failed to set ECH GREASE options";
+            }
         }
 
         // ALPS (application settings): only Chrome sends it.

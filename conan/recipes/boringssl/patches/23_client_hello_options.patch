@@ -1,19 +1,24 @@
 diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
 --- a/include/openssl/ssl.h
 +++ b/include/openssl/ssl.h
-@@ -3067,6 +3067,16 @@
+@@ -3067,6 +3067,21 @@
  // (RFC 9345) with the given signature algorithms |prefs|.
  OPENSSL_EXPORT void SSL_set_delegated_credentials(SSL *ssl, const uint16_t *prefs,
                                                    size_t num_prefs);
-+// Select the TLS 1.3 cipher order and ECH GREASE style for a browser
-+// ClientHello. The default retains BoringSSL's hardware-based preferences.
-+enum ssl_client_hello_style_t BORINGSSL_ENUM_INT {
-+  ssl_client_hello_default,
-+  ssl_client_hello_firefox,
-+  ssl_client_hello_safari,
-+};
-+OPENSSL_EXPORT void SSL_set_client_hello_style(
-+    SSL *ssl, enum ssl_client_hello_style_t style);
++
++// SSL_set_tls13_cipher_order copies a permutation of all supported TLS 1.3
++// cipher suite IDs for the ClientHello. It returns one on success and zero
++// on error. Compliance policies take precedence.
++OPENSSL_EXPORT int SSL_set_tls13_cipher_order(SSL *ssl, const uint16_t *ids,
++                                               size_t num);
++
++// SSL_set_ech_grease_options sets the synthetic inner length before the AEAD
++// tag (zero for automatic sizing). If |random_aead| is nonzero, the dummy
++// ECH extension advertises AES-128-GCM or ChaCha20-Poly1305 at random instead
++// of using hardware preferences. This neither enables GREASE nor affects
++// real ECH. Returns one on success and zero on error.
++OPENSSL_EXPORT int SSL_set_ech_grease_options(SSL *ssl, size_t inner_len,
++                                             int random_aead);
 +
  // SSL_set_extension_order pins the ClientHello extension order for |ssl|. The
  // |num| extension types in |ids| are advertised first, in this exact order,
@@ -21,11 +26,13 @@ diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
 diff --git a/ssl/internal.h b/ssl/internal.h
 --- a/ssl/internal.h
 +++ b/ssl/internal.h
-@@ -3486,6 +3486,8 @@
+@@ -3486,6 +3486,10 @@
    // See |SSL_set_extension_order| and |ssl_setup_extension_permutation|.
    Array<uint16_t> extension_order;
  
-+  ssl_client_hello_style_t client_hello_style = ssl_client_hello_default;
++  Array<uint16_t> tls13_cipher_order;
++  size_t ech_grease_inner_len = 0;
++  bool ech_grease_random_aead = false;
 +
    // server_padding_request, if |server_padding_enabled| is set, is the number of
    // padding bytes requested in the server_padding ClientHello extension.
@@ -33,14 +40,31 @@ diff --git a/ssl/internal.h b/ssl/internal.h
 diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
 --- a/ssl/ssl_lib.cc
 +++ b/ssl/ssl_lib.cc
-@@ -2279,6 +2279,12 @@
+@@ -2279,6 +2279,29 @@
        bssl::MakeConstSpan(prefs, num_prefs));
  }
  
-+void SSL_set_client_hello_style(SSL *ssl, ssl_client_hello_style_t style) {
-+  if (ssl->config) {
-+    ssl->config->client_hello_style = style;
++int SSL_set_tls13_cipher_order(SSL *ssl, const uint16_t *ids, size_t num) {
++  static const uint16_t kSuites[] = {
++      SSL_CIPHER_AES_128_GCM_SHA256,
++      SSL_CIPHER_AES_256_GCM_SHA384,
++      SSL_CIPHER_CHACHA20_POLY1305_SHA256,
++  };
++  if (!ssl->config || !ids || num != std::size(kSuites) ||
++      !std::is_permutation(std::begin(kSuites), std::end(kSuites), ids)) {
++    return 0;
 +  }
++  return ssl->config->tls13_cipher_order.CopyFrom(bssl::MakeConstSpan(ids, num));
++}
++
++int SSL_set_ech_grease_options(SSL *ssl, size_t inner_len, int random_aead) {
++  // Leave room in the extension for the 42-byte header and 16-byte tag.
++  if (!ssl->config || inner_len > UINT16_MAX - 42 - 16) {
++    return 0;
++  }
++  ssl->config->ech_grease_inner_len = inner_len;
++  ssl->config->ech_grease_random_aead = random_aead != 0;
++  return 1;
 +}
 +
  void SSL_set_extension_order(SSL *ssl, const uint16_t *ids, size_t num) {
@@ -49,19 +73,7 @@ diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
 diff --git a/ssl/handshake_client.cc b/ssl/handshake_client.cc
 --- a/ssl/handshake_client.cc
 +++ b/ssl/handshake_client.cc
-@@ -128,6 +128,11 @@
-         SSL_CIPHER_CHACHA20_POLY1305_SHA256,
-     };
- 
-+    static const uint16_t kCiphersSafari[] = {
-+        SSL_CIPHER_AES_256_GCM_SHA384,
-+        SSL_CIPHER_CHACHA20_POLY1305_SHA256,
-+        SSL_CIPHER_AES_128_GCM_SHA256,
-+    };
-     static const uint16_t kCiphersChaCha20Middle[] = {
-         SSL_CIPHER_AES_128_GCM_SHA256,
-         SSL_CIPHER_CHACHA20_POLY1305_SHA256,
-@@ -137,7 +142,7 @@
+@@ -137,7 +137,7 @@
      const bool has_aes_hw = EVP_has_aes_hardware();
      const bool chacha20_middle =
          ssl->config->aes_hw_override && !ssl->config->aes_hw_override_value;
@@ -70,17 +82,14 @@ diff --git a/ssl/handshake_client.cc b/ssl/handshake_client.cc
          chacha20_middle
              ? bssl::Span<const uint16_t>(kCiphersChaCha20Middle)
              : (ssl->config->compliance_policy ==
-@@ -147,6 +152,14 @@
+@@ -147,6 +147,11 @@
                            ? bssl::Span<const uint16_t>(kCiphersAESHardware)
                            : bssl::Span<const uint16_t>(
                                  kCiphersNoAESHardware)));
 +
-+    if (ssl->config->compliance_policy == ssl_compliance_policy_none) {
-+      if (ssl->config->client_hello_style == ssl_client_hello_safari) {
-+        ciphers = kCiphersSafari;
-+      } else if (ssl->config->client_hello_style == ssl_client_hello_firefox) {
-+        ciphers = kCiphersChaCha20Middle;
-+      }
++    if (ssl->config->compliance_policy == ssl_compliance_policy_none &&
++        !ssl->config->tls13_cipher_order.empty()) {
++      ciphers = ssl->config->tls13_cipher_order;
 +    }
  
      for (auto cipher : ciphers) {
@@ -88,30 +97,30 @@ diff --git a/ssl/handshake_client.cc b/ssl/handshake_client.cc
 diff --git a/ssl/encrypted_client_hello.cc b/ssl/encrypted_client_hello.cc
 --- a/ssl/encrypted_client_hello.cc
 +++ b/ssl/encrypted_client_hello.cc
-@@ -734,9 +734,12 @@
+@@ -734,9 +734,11 @@
    }
  
    const uint16_t kdf_id = EVP_HPKE_HKDF_SHA256;
 -  const bool has_aes_hw = EVP_has_aes_hardware();
-+  const bool firefox =
-+      hs->config->client_hello_style == ssl_client_hello_firefox;
-+  // NSS chooses the GREASE AEAD randomly, independently of AES hardware.
-+  const bool use_aes = firefox ? random_size(0, 1) != 0 : EVP_has_aes_hardware();
++  const bool advertise_aes = hs->config->ech_grease_random_aead
++                                 ? random_size(0, 1) != 0
++                                 : EVP_has_aes_hardware();
    const EVP_HPKE_AEAD *aead =
 -      has_aes_hw ? EVP_hpke_aes_128_gcm() : EVP_hpke_chacha20_poly1305();
-+      use_aes ? EVP_hpke_aes_128_gcm() : EVP_hpke_chacha20_poly1305();
++      advertise_aes ? EVP_hpke_aes_128_gcm() : EVP_hpke_chacha20_poly1305();
    static_assert(ssl_grease_ech_config_id < sizeof(hs->grease_seed),
                  "hs->grease_seed is too small");
    uint8_t config_id = hs->grease_seed[ssl_grease_ech_config_id];
-@@ -760,8 +763,10 @@
+@@ -760,8 +762,11 @@
    // The server_name extension has an overhead of 9 bytes. For now, arbitrarily
    // estimate maximum_name_length to be between 32 and 100 bytes. Then round up
    // to a multiple of 32, to match RFC 9849, section 6.1.3.
 -  const size_t payload_len =
 -      32 * random_size(128 / 32, 224 / 32) + aead_overhead(aead);
-+  // Firefox 162 pads its synthetic inner hello to 224 bytes for a
-+  // normal SNI (security.tls.ech.grease_size = 100). See NSS tls13ech.c.
-+  const size_t inner_len = firefox ? 224 : 32 * random_size(128 / 32, 224 / 32);
++  size_t inner_len = hs->config->ech_grease_inner_len;
++  if (inner_len == 0) {
++    inner_len = 32 * random_size(128 / 32, 224 / 32);
++  }
 +  const size_t payload_len = inner_len + aead_overhead(aead);
    bssl::ScopedCBB cbb;
    CBB enc_cbb, payload_cbb;
