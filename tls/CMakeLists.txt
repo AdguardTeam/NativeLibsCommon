@@ -25,6 +25,17 @@ find_package(ngtcp2 REQUIRED)
 target_link_libraries(${PROJECT_NAME} PUBLIC ag_common openssl::openssl)
 target_link_libraries(${PROJECT_NAME} PRIVATE ngtcp2::ngtcp2 brotli::brotli)
 
+if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "mips")
+    find_package(ZLIB CONFIG REQUIRED)
+    find_package(zstd CONFIG REQUIRED)
+    if (TARGET zstd::libzstd_static)
+        set(ZSTD_TARGET zstd::libzstd_static)
+    else ()
+        set(ZSTD_TARGET zstd::libzstd_shared)
+    endif ()
+    target_link_libraries(${PROJECT_NAME} PRIVATE ZLIB::ZLIB ${ZSTD_TARGET})
+endif ()
+
 if (MSVC)
     target_compile_definitions(${PROJECT_NAME} PRIVATE
             WIN32_LEAN_AND_MEAN
@@ -37,12 +48,16 @@ set(TEST_DIR ${CMAKE_CURRENT_SOURCE_DIR}/test)
 
 add_library(ja4 STATIC EXCLUDE_FROM_ALL test/ja4.cpp test/client_hello.cpp)
 target_include_directories(ja4 PUBLIC test)
-target_link_libraries(ja4 ag_common)
+target_link_libraries(ja4 PUBLIC ag_common PRIVATE openssl::openssl)
 
 link_libraries(${PROJECT_NAME})
 link_libraries(ja4)
 
 add_unit_test(make_ssl_test ${TEST_DIR} "" TRUE TRUE)
+target_compile_definitions(make_ssl_test PRIVATE CLIENTHELLO_TEST_DATA_DIR="${TEST_DIR}/data")
+if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "mips")
+    target_link_libraries(make_ssl_test PRIVATE brotli::brotli ZLIB::ZLIB ${ZSTD_TARGET})
+endif ()
 
 # Integration test that compares the ClientHello of real browsers with the `make_ssl` profiles.
 # It needs macOS, installed browsers and a GUI session; keep it out of `tests`/CTest so that

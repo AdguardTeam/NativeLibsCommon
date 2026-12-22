@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -34,6 +35,7 @@
 #include <unistd.h>
 
 #include <openssl/bio.h>
+#include <openssl/bytestring.h>
 #include <openssl/ssl.h>
 
 #include "common/format.h"
@@ -64,14 +66,29 @@ constexpr int KILL_WAIT_STEPS = 50;
 
 /** The ClientHello fields that the test compares. */
 struct ClientHelloView {
+    size_t record_size = 0;
+    std::optional<std::vector<uint8_t>> ech;
+
+    uint16_t legacy_version = 0;
+    uint8_t session_id_length = 0;
+    std::vector<uint8_t> compression_methods;
+    std::vector<uint16_t> key_share_lengths;
+    std::map<uint16_t, std::vector<uint8_t>> fixed_extensions;
+    std::vector<std::vector<uint8_t>> grease_bodies;
     std::string sni;
     std::vector<uint16_t> cipher_suites;
     std::vector<uint16_t> extensions;
     std::vector<uint16_t> groups;
     std::vector<uint16_t> sigalgs;
+    std::vector<uint16_t> cert_compression;
     std::vector<uint16_t> supported_versions;
     std::vector<uint16_t> key_share_groups;
     std::vector<std::string> alpn;
+
+    /** Size of the ECH extension body, excluding the extension header. */
+    size_t ech_size() const {
+        return ech ? ech->size() : 0;
+    }
 };
 
 /** A browser that the test captures. */
@@ -120,26 +137,69 @@ const BrowserSpec SAFARI = {
         true,
 };
 
-static std::vector<uint16_t> without_grease_and_padding(const std::vector<uint16_t> &values) {
-    std::vector<uint16_t> result = without_grease(values);
-    std::erase_if(result, [](uint16_t value) {
-        return value == TLSEXT_TYPE_padding;
-    });
-    return result;
+// Keep GREASE slots in the comparison. Only their randomly chosen codepoints vary.
+static constexpr uint16_t GREASE = 0x0a0a;
+
+static std::vector<uint16_t> normalize_grease(std::vector<uint16_t> values) {
+    std::ranges::replace_if(values, is_grease_value, GREASE);
+    return values;
 }
 
-/** Remove the values that JA4 ignores, so the diff shows only meaningful differences. */
-static ClientHelloView clean_client_hello(const ag::tls::test::ClientHello &parsed) {
+/** Keep stable extension bodies, comparing randomized vectors through their parsed fields. */
+static ClientHelloView clean_client_hello(const ClientHello &parsed, size_t record_size) {
     ClientHelloView hello;
+    hello.record_size = record_size;
+    hello.legacy_version = parsed.hello_version;
+    hello.session_id_length = parsed.session_id_length;
+    hello.compression_methods = parsed.compression_methods;
     hello.sni = parsed.sni;
-    hello.cipher_suites = without_grease(parsed.cipher_suites);
-    hello.extensions = without_grease_and_padding(parsed.extensions);
-    hello.groups = without_grease(parsed.supported_groups);
-    hello.sigalgs = without_grease(parsed.signature_algorithms);
-    hello.supported_versions = without_grease(parsed.supported_versions);
-    hello.key_share_groups = without_grease(parsed.key_share_groups);
+    hello.cipher_suites = normalize_grease(parsed.cipher_suites);
+    hello.extensions = normalize_grease(parsed.extensions);
+    hello.groups = normalize_grease(parsed.supported_groups);
+    hello.sigalgs = normalize_grease(parsed.signature_algorithms);
+    hello.cert_compression = parsed.cert_compression;
+    hello.supported_versions = normalize_grease(parsed.supported_versions);
+    hello.key_share_groups = normalize_grease(parsed.key_share_groups);
+    hello.key_share_lengths = parsed.key_share_lengths;
     hello.alpn = parsed.alpn_protocols;
+    for (const Extension &ext : parsed.extension_details) {
+        switch (ext.type) {
+        case EXT_SUPPORTED_GROUPS:
+        case EXT_SIGNATURE_ALGORITHMS:
+        case EXT_SUPPORTED_VERSIONS:
+        case EXT_KEY_SHARE:
+            break;
+        case TLSEXT_TYPE_encrypted_client_hello:
+            hello.ech = ext.data;
+            break;
+        default:
+            if (is_grease_value(ext.type)) {
+                hello.grease_bodies.push_back(ext.data);
+            } else {
+                hello.fixed_extensions.emplace(ext.type, ext.data);
+            }
+        }
+    }
     return hello;
+}
+
+/** Check the outer ECH framing without comparing random IDs, encapsulated keys or ciphertext. */
+static bool valid_ech_grease(const std::vector<uint8_t> &data, bool chrome) {
+    CBS body;
+    CBS enc;
+    CBS payload;
+    CBS_init(&body, data.data(), data.size());
+    uint8_t type;
+    uint16_t kdf;
+    uint16_t aead;
+    if (!CBS_get_u8(&body, &type) || type != 0 || !CBS_get_u16(&body, &kdf) || kdf != 1 || !CBS_get_u16(&body, &aead)
+            || (aead != 1 && aead != 3) || !CBS_skip(&body, 1) || !CBS_get_u16_length_prefixed(&body, &enc)
+            || CBS_len(&enc) != 32 || !CBS_get_u16_length_prefixed(&body, &payload) || CBS_len(&body) != 0) {
+        return false;
+    }
+    // A padded synthetic inner ClientHello and a 16-byte AEAD tag.
+    size_t len = CBS_len(&payload);
+    return chrome ? len >= 144 && len <= 240 && (len - 16) % 32 == 0 : len == 240;
 }
 
 static std::string to_hex(uint16_t value) {
@@ -399,6 +459,32 @@ static std::string diff_alpn(const std::vector<std::string> &actual, std::string
 static std::string diff_client_hellos(const ClientHelloView &actual, std::string_view actual_name,
         const ClientHelloView &expected, std::string_view expected_name, bool permuted_extensions) {
     std::string out;
+    for (const auto *hello : {&actual, &expected}) {
+        if (hello->ech && !valid_ech_grease(*hello->ech, permuted_extensions)) {
+            out += ag::format("{} has unexpected ECH GREASE framing or size ({} bytes)\n",
+                    hello == &actual ? actual_name : expected_name, hello->ech_size());
+        }
+    }
+    const size_t actual_size = actual.record_size - (permuted_extensions ? actual.ech_size() : 0);
+    const size_t expected_size = expected.record_size - (permuted_extensions ? expected.ech_size() : 0);
+    if (actual_size != expected_size) {
+        out += ag::format("TLS record sizes differ ({} {} bytes including {} ECH bytes, {} {} including {})\n",
+                actual_name, actual.record_size, actual.ech_size(), expected_name, expected.record_size,
+                expected.ech_size());
+    }
+    if (actual.legacy_version != expected.legacy_version || actual.session_id_length != expected.session_id_length
+            || actual.compression_methods != expected.compression_methods) {
+        out += "Legacy version, session ID length or compression methods differ\n";
+    }
+    if (actual.grease_bodies != expected.grease_bodies) {
+        out += "GREASE extension bodies differ\n";
+    }
+    for (const auto &[type, body] : actual.fixed_extensions) {
+        auto it = expected.fixed_extensions.find(type);
+        if (it != expected.fixed_extensions.end() && it->second != body) {
+            out += ag::format("{} extension body differs\n", extension_name(type));
+        }
+    }
     if (actual.sni != expected.sni) {
         out += ag::format(
                 "SNI differ: {} has \"{}\", {} has \"{}\"\n", actual_name, actual.sni, expected_name, expected.sni);
@@ -411,6 +497,13 @@ static std::string diff_client_hellos(const ClientHelloView &actual, std::string
     const char *extensions_label = "extensions (wire order)";
     if (permuted_extensions) {
         // Chrome permutes the extension order on every handshake, so only the set is meaningful.
+        // GREASE extensions frame the permuted block in a fresh Chrome handshake.
+        auto framed = [](const auto &types) {
+            return types.size() >= 2 && types.front() == GREASE && types.back() == GREASE;
+        };
+        if (!framed(actual_extensions) || !framed(expected_extensions)) {
+            out += "Chrome GREASE extensions must be first and last\n";
+        }
         std::ranges::sort(actual_extensions);
         std::ranges::sort(expected_extensions);
         extensions_label = "extensions (set; this profile permutes the wire order)";
@@ -421,10 +514,14 @@ static std::string diff_client_hellos(const ClientHelloView &actual, std::string
     out += diff_sequence("supported groups", actual.groups, actual_name, expected.groups, expected_name, group_name);
     out += diff_sequence(
             "signature algorithms", actual.sigalgs, actual_name, expected.sigalgs, expected_name, sigalg_name);
+    out += diff_sequence("compress_certificate", actual.cert_compression, actual_name, expected.cert_compression,
+            expected_name, to_hex);
     out += diff_sequence("supported versions", actual.supported_versions, actual_name, expected.supported_versions,
             expected_name, to_hex);
     out += diff_sequence("key share groups", actual.key_share_groups, actual_name, expected.key_share_groups,
             expected_name, group_name);
+    out += diff_sequence("key share lengths", actual.key_share_lengths, actual_name, expected.key_share_lengths,
+            expected_name, to_hex);
     out += diff_alpn(actual.alpn, actual_name, expected.alpn, expected_name);
     return out;
 }
@@ -563,13 +660,16 @@ static void append_artifact(const std::string &name, const std::string &text) {
 }
 
 static std::string describe_client_hello(const ClientHelloView &hello, const std::string &ja4) {
-    return ag::format("ja4: {}\nsni: {}\ncipher_suites: {}\nextensions: {}\nsupported_groups: {}\n"
-                      "signature_algorithms: {}\nsupported_versions: {}\nkey_share_groups: {}\nalpn: {}\n",
-            ja4, hello.sni.empty() ? std::string_view("(none)") : std::string_view(hello.sni),
+    return ag::format("record_bytes: {}\nech_bytes: {}\nja4: {}\nsni: {}\ncipher_suites: {}\nextensions: "
+                      "{}\nsupported_groups: {}\n"
+                      "signature_algorithms: {}\ncompress_certificate: {}\nsupported_versions: {}\nkey_share_groups: "
+                      "{}\nalpn: {}\n",
+            hello.record_size, hello.ech_size(), ja4,
+            hello.sni.empty() ? std::string_view("(none)") : std::string_view(hello.sni),
             format_sequence(hello.cipher_suites, cipher_name), format_sequence(hello.extensions, extension_name),
             format_sequence(hello.groups, group_name), format_sequence(hello.sigalgs, sigalg_name),
-            format_sequence(hello.supported_versions, to_hex), format_sequence(hello.key_share_groups, group_name),
-            format_alpn(hello.alpn));
+            format_sequence(hello.cert_compression, to_hex), format_sequence(hello.supported_versions, to_hex),
+            format_sequence(hello.key_share_groups, group_name), format_alpn(hello.alpn));
 }
 
 static std::string ja4_of(const std::vector<uint8_t> &record) {
@@ -1043,7 +1143,7 @@ static void check_browser(const BrowserSpec &browser) {
     std::optional<ag::tls::test::ClientHello> parsed_browser =
             ag::tls::test::parse_client_hello({capture.hello.data(), capture.hello.size()}, false);
     ASSERT_TRUE(parsed_browser.has_value()) << "cannot parse the " << browser.display_name << " ClientHello";
-    ClientHelloView browser_hello = clean_client_hello(*parsed_browser);
+    ClientHelloView browser_hello = clean_client_hello(*parsed_browser, capture.hello.size());
 
     std::string build_error;
     // The browser profiles are expected to advertise these two protocols. Use the
@@ -1056,7 +1156,7 @@ static void check_browser(const BrowserSpec &browser) {
     std::optional<ag::tls::test::ClientHello> parsed_profile =
             ag::tls::test::parse_client_hello({profile_record->data(), profile_record->size()}, false);
     ASSERT_TRUE(parsed_profile.has_value()) << "cannot parse the profile ClientHello";
-    ClientHelloView profile_hello = clean_client_hello(*parsed_profile);
+    ClientHelloView profile_hello = clean_client_hello(*parsed_profile, profile_record->size());
 
     const std::string browser_ja4 = ja4_of(capture.hello);
     const std::string profile_ja4 = ja4_of(*profile_record);
@@ -1073,36 +1173,13 @@ static void check_browser(const BrowserSpec &browser) {
         write_artifact(ag::format("diff-{}.txt", browser.id), diff);
     }
 
-    // JA4 is the compatibility criterion for the fields it hashes: the cipher suite set, the
-    // extension set and the signature algorithms. It does not hash the group lists or the
-    // supported versions, so assert those separately. It also sorts the extension types, so
-    // assert the Firefox wire order explicitly.
-    //
-    // An empty fingerprint means that `ag::ja4::compute` rejected the bytes. Two empty strings
-    // compare equal, so assert them first or the test passes without checking anything.
-    ASSERT_FALSE(browser_ja4.empty()) << browser.display_name << ": cannot compute the browser JA4";
-    ASSERT_FALSE(profile_ja4.empty()) << "cannot compute the make_ssl profile JA4";
-
-    EXPECT_EQ(browser_hello.groups, profile_hello.groups) << diff;
-    EXPECT_EQ(browser_hello.key_share_groups, profile_hello.key_share_groups) << diff;
-    EXPECT_EQ(browser_hello.supported_versions, profile_hello.supported_versions) << diff;
-    if (browser.profile == TlsClientProfile::FIREFOX) {
-        EXPECT_EQ(browser_hello.extensions, profile_hello.extensions) << diff;
-    }
-
-    // A raw cipher-order difference (for example, Safari puts TLS_AES_256_GCM_SHA384 first) is
-    // reported in the diff artifact but does not fail the test. The Firefox extension order is
-    // asserted above.
-    if (browser_ja4 != profile_ja4) {
-        FAIL() << browser.display_name << " does not match the make_ssl profile\n"
-               << "    browser JA4: " << browser_ja4 << "\n"
-               << "    profile JA4: " << profile_ja4 << "\n"
-               << diff;
-    }
-    if (!diff.empty()) {
-        ag::print(stderr, "[NOTE] {}: JA4 matches, but the raw ClientHello differs (see diff-{}.txt)\n{}",
-                browser.display_name, browser.id, diff);
-    }
+    write_artifact(ag::format("profile-{}.bin", browser.id), profile_record->data(), profile_record->size());
+    ASSERT_FALSE(browser_ja4.empty());
+    EXPECT_EQ(capture.hello[1], (*profile_record)[1]);
+    EXPECT_EQ(capture.hello[2], (*profile_record)[2]);
+    ASSERT_FALSE(profile_ja4.empty());
+    EXPECT_EQ(browser_ja4, profile_ja4) << diff;
+    EXPECT_TRUE(diff.empty()) << diff;
 }
 
 // Print the reference fingerprints. The scheduled workflow stores them as artifacts, so a drift
@@ -1146,6 +1223,46 @@ TEST(ClientHelloProfiles, Safari) {
     check_browser(SAFARI);
 }
 
+// Only Chrome's ECH padding and extension permutation can vary independently of the profile.
+TEST(ClientHelloProfiles, WireDifferences) {
+    ClientHelloView reference;
+    reference.record_size = 1917;
+    auto ech = [](uint8_t payload_size) {
+        std::vector<uint8_t> data = {0, 0, 1, 0, 1, 0, 0, 32};
+        data.resize(40); // X25519 encapsulated key
+        data.insert(data.end(), {0, payload_size});
+        data.resize(data.size() + payload_size);
+        return data;
+    };
+    reference.ech = ech(144);
+    reference.cipher_suites = normalize_grease({0x3a3a, 0x1301, 0x1302});
+    reference.extensions = normalize_grease({0x1a1a, 10, 13, 0x2a2a});
+    auto actual = reference;
+    actual.record_size += 32;
+    actual.ech = ech(176);
+    actual.extensions = normalize_grease({0x4a4a, 13, 10, 0x5a5a});
+    auto diff = [&]() {
+        return diff_client_hellos(actual, "browser", reference, "profile", true);
+    };
+    EXPECT_TRUE(diff().empty());
+    EXPECT_FALSE(diff_client_hellos(actual, "browser", reference, "profile", false).empty());
+    actual.ech = ech(177);
+    ++actual.record_size;
+    EXPECT_FALSE(diff().empty());
+    actual.ech = ech(176);
+    EXPECT_FALSE(diff().empty());
+    actual = reference;
+    std::swap(actual.cipher_suites[1], actual.cipher_suites[2]);
+    EXPECT_FALSE(diff().empty());
+    actual = reference;
+    actual.cipher_suites.erase(actual.cipher_suites.begin());
+    EXPECT_FALSE(diff().empty());
+    actual = reference;
+    actual.fixed_extensions[TLSEXT_TYPE_record_size_limit] = {0x40, 0x00};
+    reference.fixed_extensions[TLSEXT_TYPE_record_size_limit] = {0x40, 0x01};
+    EXPECT_FALSE(diff().empty());
+}
+
 // Guards the diff machinery without a browser. A mismatched profile must produce a readable
 // report, so a real mismatch in the tests above can never pass silently.
 TEST(ClientHelloProfiles, MismatchDiffIsReported) {
@@ -1166,17 +1283,17 @@ TEST(ClientHelloProfiles, MismatchDiffIsReported) {
             ag::tls::test::parse_client_hello({chrome_record->data(), chrome_record->size()}, false);
     ASSERT_TRUE(parsed_chrome.has_value());
 
-    ClientHelloView safari = clean_client_hello(*parsed_safari);
-    ClientHelloView chrome = clean_client_hello(*parsed_chrome);
+    ClientHelloView safari = clean_client_hello(*parsed_safari, safari_record->size());
+    ClientHelloView chrome = clean_client_hello(*parsed_chrome, chrome_record->size());
 
     const std::string diff = diff_client_hellos(safari, "SAFARI", chrome, "CHROME", false);
     EXPECT_FALSE(diff.empty());
-    // These profiles differ in every field that the diff reports. Assert each section, so a
-    // refactor cannot silently drop one and still pass because another section is non-empty.
+    // Check each expected difference independently.
     const char *expected_sections[] = {
             "cipher suites",
             "extensions",
             "supported groups",
+            "compress_certificate",
             "signature algorithms",
     };
     for (const char *section : expected_sections) {

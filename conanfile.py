@@ -36,6 +36,8 @@ class NativeLibsCommon(ConanFile):
             self.requires("openssl/4.0.2@adguard/oss", transitive_headers=True, force=True)
         else:
             self.requires("openssl/boring-2026-05-08@adguard/oss", transitive_headers=True)
+            self.requires("zlib/1.4", transitive_headers=True)
+            self.requires("zstd/1.6.0", transitive_headers=True)
         self.requires("pcre2/10.49@adguard/oss", transitive_headers=True)
 
     def build_requirements(self):
@@ -115,6 +117,8 @@ class NativeLibsCommon(ConanFile):
             "openssl::openssl",
             "pcre2::pcre2",
         ]
+        if "mips" not in str(self.settings.arch):
+            self.cpp_info.requires.extend(["zlib::zlib", "zstd::zstdlib"])
         if self.settings.os == "Windows":
             self.cpp_info.system_libs = ["ws2_32", "iphlpapi", "ntdll", "fwpuclnt"]
         else:

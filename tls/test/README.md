@@ -3,8 +3,8 @@
 `clienthello_profiles_test.cpp` checks that the ClientHello produced by
 `make_ssl` still matches the ClientHello of a real browser. It runs Chrome,
 Chrome Canary, Firefox and Safari against a local TLS server, captures the
-raw bytes of the first TLS record, and compares the JA4 fingerprint of the
-browser with the JA4 fingerprint of the matching `TlsClientProfile`.
+first TLS record, and compares JA4 and the wire fields with the matching
+`TlsClientProfile`.
 
 The test is not part of `make test`. It needs macOS, installed browsers and
 a GUI session, so pull-request CI does not build or run it. The
@@ -27,6 +27,7 @@ ships Safari only.
 ## Run the test locally
 
 ```shell
+conan export conan/recipes/boringssl --user=adguard --channel=oss
 make PRESET=clang-debug test-clienthello
 ```
 
@@ -61,21 +62,21 @@ For each browser the test does the following:
    list. The list is deliberately not the browser's list, so an ALPN
    difference shows up in the diff.
 6. Compares the two JA4 fingerprints.
-7. Asserts the supported groups, key share groups and supported versions
-   separately, because JA4 ignores the group lists and only takes the
-   highest supported version into account. For Firefox it also asserts
-   the extension wire order, because JA4 sorts the extension types before
-   hashing.
+7. Checks the record size, versions, session ID length, legacy compression
+   methods, cipher order, ALPN, signature algorithms, supported groups,
+   key share groups and lengths, certificate compression algorithms and
+   fixed extension bodies. The test compares GREASE positions and counts
+   using `0x0a0a` as a placeholder for each randomized codepoint.
+8. Checks extension order for Firefox and Safari. Chrome and Canary shuffle
+   their extensions between two GREASE entries, so the test compares the
+   sorted lists and checks both boundary entries.
 
-The test fails when JA4 differs, or when the supported groups, key share
-groups or supported versions differ, including their wire order. It also
-fails when the Firefox extension order differs. JA4 hashes the cipher
-suite set, the extension set and the signature algorithms, and it takes
-the first and last character of the first ALPN protocol. A difference in
-the cipher suite order or in the ALPN list beyond the first protocol is
-written to the artifacts but does not fail the test. Chrome permutes the
-extension order on every handshake, so for Chrome profiles the test
-compares the extension set, not the order.
+For the fresh localhost handshake, Firefox sends a 282-byte ECH GREASE
+body. Chrome and Canary vary the ECH payload from 144 to 240 bytes in
+32-byte steps. The test validates the framing and length of each ECH body
+and subtracts its size from the Chrome records before comparing lengths.
+It ignores random bytes, session ID contents, ephemeral key material,
+ECH configuration IDs and ciphertext. The checks cover TLS over TCP.
 
 ## Environment variables
 
@@ -99,6 +100,14 @@ same JA4 as the GUI ClientHello. Re-check this with
 `tls/test/data/clienthello_test_key.pem` are a self-signed certificate for
 `localhost` with a 100-year validity. They are test data, not a secret.
 
+On BoringSSL builds, `make test` also uses this certificate for in-memory
+handshakes. `MakeSsl.ProfileHandshakes` exercises all seven profiles with
+TLS 1.2, TLS 1.3 and a TLS 1.3 HelloRetryRequest for P-384. The client
+trusts the test certificate and verifies the hostname. The tests check
+SNI, ALPN and application data in both directions.
+`MakeSsl.CompressedCertificateHandshake` covers each advertised browser
+and compression algorithm combination, plus malformed input.
+
 ## Artifacts
 
 When `AG_CLIENTHELLO_ARTIFACTS_DIR` is set, the test writes:
@@ -108,7 +117,8 @@ When `AG_CLIENTHELLO_ARTIFACTS_DIR` is set, the test writes:
   `MakeSsl.Ja4Profiles` in `tls/test/make_ssl_test.cpp`; `BORINGSSL_DEFAULT`
   is printed there but deliberately not asserted.
 - `ja4-browsers.txt` - browser id, browser version and browser JA4.
-- `clienthello-<browser>.bin` - raw first TLS record.
+- `clienthello-<browser>.bin` - raw first TLS record from the browser.
+- `profile-<browser>.bin` - corresponding raw record from `make_ssl`.
 - `clienthello-<browser>.txt` - parsed ClientHello and JA4.
 - `diff-<browser>.txt` - parameter diff, written when the raw ClientHello
   differs from the profile.
@@ -127,16 +137,34 @@ local experiment. Then do the following:
    - the min/max protocol versions (`SSL_set_min_proto_version()` and
      `SSL_set_max_proto_version()`);
    - the extension order in `extension_order_for()`;
+   - TLS 1.3 cipher order and Firefox ECH GREASE options in `make_ssl()`.
+     The setters come from `23_client_hello_options.patch`.
+   - certificate compression in `configure_cert_compression()`. BoringSSL
+     advertises algorithms in registration order. For a new algorithm,
+     add its decompressor and update the dependencies in `conanfile.py`
+     and `tls/CMakeLists.txt`.
    - the profile-specific blocks in `make_ssl()`.
    The key-share groups follow the `groups_for()` order, except where a profile
    pins an explicit list (`FIREFOX` sets `FIREFOX_KEY_SHARES` in `make_ssl()`).
-3. Run `make PRESET=clang-debug test-clienthello` again until the JA4
-   fingerprints and the supported groups, key share groups and supported
-   versions match.
-4. Update the expected values in `tls/test/make_ssl_test.cpp`:
-   - the JA4 fingerprints in `MakeSsl.Ja4Profiles`;
-   - the groups, key-share groups and supported versions in
-     `MakeSsl.ParsedClientHelloFields`.
+3. Rerun `make PRESET=clang-debug test-clienthello` until JA4 matches and
+   the [wire comparison](#what-the-test-checks) reports no differences.
+   Check the record size and version, legacy version, session ID length,
+   compression methods, cipher order, SNI, ALPN, signature algorithms,
+   supported groups and versions, key share groups and lengths, certificate
+   compression algorithms, GREASE layout and bodies, fixed extension bodies,
+   and ECH framing and size. Firefox and Safari must match extension order.
+   For Chrome and Canary, compare the extension set and GREASE boundaries
+   and exclude the variable ECH body size from the record size.
+4. Update the expected values in `tls/test/make_ssl_test.cpp`.
+    - Update JA4 fingerprints in `MakeSsl.Ja4Profiles`.
+    - Update groups, key share groups and supported versions in
+      `MakeSsl.ParsedClientHelloFields`.
+    - Update certificate compression algorithms in `MakeSsl.CertificateCompression`.
+    - Update record sizes, GREASE slots, key share lengths, TLS 1.3 cipher
+      order and ECH body size in `MakeSsl.FirefoxAndSafariWireFormat`.
+      For localhost, Firefox currently sends a 282-byte ECH body and Safari
+      omits ECH.
+
    The test prints the JA4 values, and they are also in
    `ja4-browsers.txt`.
 5. Run `make test` to check the unit tests.

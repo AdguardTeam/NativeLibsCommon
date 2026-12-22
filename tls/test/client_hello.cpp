@@ -198,6 +198,7 @@ static int hello_parse(Parser *parser, U8View data) {
         return 0;
     }
 
+    parser->hello.session_id_length = c->session_id.len;
     const uint8_t *d = c->session_id.data + c->session_id.len;
 
     // cipher_suite[]
@@ -224,6 +225,7 @@ static int hello_parse(Parser *parser, U8View data) {
         return 0;
     }
 
+    parser->hello.compression_methods.assign(d + 1, d + 1 + size);
     d += 1 + size;
 
     parser->buf = {d, size_t(end - d)};
@@ -305,22 +307,21 @@ static int ext_sigalgs_parse(Parser *parser, const uint8_t *data, size_t len) {
     return TLS_RDONE;
 }
 
-/** Get the list of supported versions. Return TLS_RDONE on success;  <=0 on error. */
-static int ext_suppvers_parse(Parser *parser, const uint8_t *data, size_t len) {
+/** Parse a byte-length-prefixed list of 16-bit values. Return TLS_RDONE on success;  <=0 on error. */
+static int parse_u16_list(std::vector<uint16_t> &values, const uint8_t *data, size_t len) {
     const uint8_t *end = data + len;
     int size = datalen8(data, end);
-    if (size < 0) {
+    if (size <= 0 || (size_t) size + 1 != len) {
         return 0;
     }
     data += 1;
-    end = data + size;
 
     while (data != end) {
-        int ver = read_u16(data, end);
-        if (ver < 0) {
+        int value = read_u16(data, end);
+        if (value < 0) {
             return 0;
         }
-        parser->hello.supported_versions.emplace_back((uint16_t) ver);
+        values.emplace_back((uint16_t) value);
         data += 2;
     }
 
@@ -360,12 +361,16 @@ static int ext_key_share_parse(Parser *parser, const uint8_t *data, size_t len) 
     end = data + size;
 
     while (data != end) {
+        if (end - data < 4) {
+            return 0;
+        }
         int group = read_u16(data, end);
         int key_length = read_u16(data + 2, end);
-        if (group < 0 || key_length < 0 || data + 4 + key_length > end) {
+        if (group < 0 || key_length < 0 || key_length > end - data - 4) {
             return 0;
         }
         parser->hello.key_share_groups.emplace_back((uint16_t) group);
+        parser->hello.key_share_lengths.emplace_back((uint16_t) key_length);
         data += 4 + key_length;
     }
 
@@ -401,8 +406,11 @@ static int ext_parse(Parser *parser, U8View &data) {
     case EXT_ALPN:
         r = ext_alpn_parse(parser, ext->data, n);
         break;
+    case EXT_CERT_COMPRESSION:
+        r = parse_u16_list(parser->hello.cert_compression, ext->data, n);
+        break;
     case EXT_SUPPORTED_VERSIONS:
-        r = ext_suppvers_parse(parser, ext->data, n);
+        r = parse_u16_list(parser->hello.supported_versions, ext->data, n);
         break;
     case EXT_KEY_SHARE:
         r = ext_key_share_parse(parser, ext->data, n);

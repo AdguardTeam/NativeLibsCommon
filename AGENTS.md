@@ -114,6 +114,8 @@ Full rules are documented in [README.md](README.md#code-style). Key points:
 ### C++
 
 - Language standard: **C++20** (`-std=c++20`); use `libc++`
+- Keep browser-specific ClientHello settings in `tls/make_ssl.cpp`. Expose
+  reusable TLS controls in BoringSSL patches.
 - Root namespace is `ag::`, max depth 2 (plus optional `::test`);
   namespaces are `snake_case`
 - Classes / typedefs / `using` aliases: `CamelCase`

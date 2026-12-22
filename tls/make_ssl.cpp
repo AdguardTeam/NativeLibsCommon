@@ -1,6 +1,7 @@
 #include "common/tls/make_ssl.h"
 
 #include <algorithm>
+#include <span>
 #include <vector>
 
 #include <brotli/decode.h>
@@ -13,6 +14,8 @@
 
 #ifdef OPENSSL_IS_BORINGSSL
 #include <ngtcp2/ngtcp2_crypto_boringssl.h>
+#include <zlib.h>
+#include <zstd.h>
 #else
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #endif
@@ -34,10 +37,7 @@ bool is_browser_profile(TlsClientProfile p) {
 
 #ifdef OPENSSL_IS_BORINGSSL
 
-// Per-profile TLS 1.2 cipher list. The TLS 1.3 suites are always offered by BoringSSL, so only the
-// legacy TLS 1.2 suites are listed here. JA4 sorts the cipher list before hashing, so order does not
-// move the JA4 — but JA3 and byte-exact comparison do see it, so each list is kept in its reference
-// client's own order rather than a tidied one.
+// BoringSSL advertises TLS 1.3 suites separately. JA4 sorts cipher IDs, but JA3 preserves their wire order.
 const char *cipher_list_for(TlsClientProfile profile) {
     // clang-format off
     // Enumerated explicitly (rather than an "ALL:!…" filter) so the fingerprint stays
@@ -64,12 +64,12 @@ const char *cipher_list_for(TlsClientProfile profile) {
             "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
             "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:"
             "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
-    // OkHttp / Conscrypt default suite set.
+    // OkHttp 5.3.0 on Android 16 omits TLS_RSA_WITH_3DES_EDE_CBC_SHA.
     static const char *const OKHTTP =
             "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:"
             "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
             "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:"
-            "AES128-SHA:AES256-SHA:DES-CBC3-SHA";
+            "AES128-SHA:AES256-SHA";
     // Pinned to OpenSSL 3.x — update alongside OPENSSL_SIGALGS if the reference changes.
     static const char *const OPENSSL =
             "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:DHE-RSA-AES256-GCM-SHA384:"
@@ -219,9 +219,7 @@ std::pair<const uint16_t *, size_t> extension_order_for(TlsClientProfile profile
             TLSEXT_TYPE_cert_compression,
             TLSEXT_TYPE_encrypted_client_hello,
     };
-    // OkHttp / Conscrypt order. Conscrypt is BoringSSL-based and does not
-    // permute, so its order is btls's default (pristine-upstream) order; matches
-    // the wreq OkHttp profile, which also pins no order.
+    // OkHttp 5.3.0 on Android 16 uses a fixed extension order.
     static constexpr uint16_t OKHTTP[] = {
             TLSEXT_TYPE_server_name,
             TLSEXT_TYPE_extended_master_secret,
@@ -324,28 +322,69 @@ constexpr uint8_t CHROME_TRUST_ANCHOR_IDS[] = {
         // clang-format on
 };
 
-int DecompressBrotliCert(
-        SSL *ssl, CRYPTO_BUFFER **out, size_t uncompressed_len, const uint8_t *in, size_t in_len) {
-    uint8_t *data;
-    CRYPTO_BUFFER *decompressed = CRYPTO_BUFFER_alloc(&data, uncompressed_len);
-    if (!decompressed) {
-        return 0;
-    }
-
-    size_t output_size = uncompressed_len;
-    if (BROTLI_DECODER_RESULT_SUCCESS != BrotliDecoderDecompress(in_len, in, &output_size, data)
-            || output_size != uncompressed_len) {
-        CRYPTO_BUFFER_free(decompressed);
-        return 0;
-    }
-
-    *out = decompressed;
-    return 1;
-}
-
 #endif // OPENSSL_IS_BORINGSSL
 
 } // namespace
+
+#ifdef OPENSSL_IS_BORINGSSL
+// RFC 8879. The pinned BoringSSL only defines constants for zlib and Brotli.
+constexpr uint16_t CERT_COMPRESSION_ZSTD = 3;
+
+template <uint16_t ALGORITHM>
+static int decompress_cert(SSL *, CRYPTO_BUFFER **out, size_t output_size, const uint8_t *in, size_t compressed_size) {
+    uint8_t *data;
+    bssl::UniquePtr<CRYPTO_BUFFER> buffer(CRYPTO_BUFFER_alloc(&data, output_size));
+    if (!buffer) {
+        return 0;
+    }
+
+    if constexpr (ALGORITHM == TLSEXT_cert_compression_zlib) {
+        // Both lengths are bounded by the 24-bit TLS handshake length.
+        uLongf size = (uLongf) output_size;
+        uLong consumed = (uLong) compressed_size;
+        if (uncompress2(data, &size, in, &consumed) != Z_OK || size != output_size || consumed != compressed_size) {
+            return 0;
+        }
+    } else if constexpr (ALGORITHM == TLSEXT_cert_compression_brotli) {
+        size_t size = output_size;
+        if (BrotliDecoderDecompress(compressed_size, in, &size, data) != BROTLI_DECODER_RESULT_SUCCESS
+                || size != output_size) {
+            return 0;
+        }
+    } else {
+        static_assert(ALGORITHM == CERT_COMPRESSION_ZSTD);
+        size_t size = ZSTD_decompress(data, output_size, in, compressed_size);
+        if (ZSTD_isError(size) || size != output_size) {
+            return 0;
+        }
+    }
+
+    *out = buffer.release();
+    return 1;
+}
+
+template <uint16_t ALGORITHM>
+static bool add_cert_compression(SSL_CTX *ctx) {
+    return SSL_CTX_add_cert_compression_alg(ctx, ALGORITHM, nullptr, decompress_cert<ALGORITHM>) == 1;
+}
+
+// BoringSSL serializes the algorithms in registration order.
+static bool configure_cert_compression(SSL_CTX *ctx, TlsClientProfile profile) {
+    if (is_chrome_profile(profile)) {
+        return add_cert_compression<TLSEXT_cert_compression_brotli>(ctx);
+    }
+    if (profile == TlsClientProfile::SAFARI) {
+        return add_cert_compression<TLSEXT_cert_compression_zlib>(ctx);
+    }
+    if (profile == TlsClientProfile::FIREFOX) {
+        return add_cert_compression<TLSEXT_cert_compression_zlib>(ctx)
+                && add_cert_compression<TLSEXT_cert_compression_brotli>(ctx)
+                && add_cert_compression<CERT_COMPRESSION_ZSTD>(ctx);
+    }
+    return true;
+}
+
+#endif // OPENSSL_IS_BORINGSSL
 
 std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
     TlsClientProfile profile = params.profile;
@@ -373,19 +412,15 @@ std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
 
 // Mimic a browser's ClientHello if we are using BoringSSL.
 #ifdef OPENSSL_IS_BORINGSSL
-    if (browser) {
-        if (SSL_CTX_add_cert_compression_alg(ctx.get(), TLSEXT_cert_compression_brotli, nullptr,
-                    DecompressBrotliCert)
-                != 1) {
-            return "Failed to add certificate compression algorithm";
-        }
+    if (!configure_cert_compression(ctx.get(), profile)) {
+        return "Failed to add certificate compression algorithm";
     }
 
     // Chrome permutes ClientHello extensions; the other profiles keep a fixed order.
     SSL_CTX_set_permute_extensions(ctx.get(), is_chrome_profile(profile));
 
-    // GREASE is sent by the browser profiles.
-    if (!quic && browser) {
+    // Firefox sends ECH GREASE but no RFC 8701 values in its TCP ClientHello.
+    if (!quic && (is_chrome_profile(profile) || profile == TlsClientProfile::SAFARI)) {
         SSL_CTX_set_grease_enabled(ctx.get(), 1);
     }
 #endif // OPENSSL_IS_BORINGSSL
@@ -455,9 +490,36 @@ std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
 // needs re-recording — that change is expected, not a regression.
 #ifdef OPENSSL_IS_BORINGSSL
     if (profile != TlsClientProfile::BORINGSSL_DEFAULT) {
+        // Keep QUIC on its existing TLS 1.3 defaults.
+        if (!quic) {
+            static constexpr uint16_t FIREFOX_ORDER[] = {
+                    SSL_CIPHER_AES_128_GCM_SHA256, SSL_CIPHER_CHACHA20_POLY1305_SHA256, SSL_CIPHER_AES_256_GCM_SHA384};
+            static constexpr uint16_t SAFARI_ORDER[] = {
+                    SSL_CIPHER_AES_256_GCM_SHA384, SSL_CIPHER_CHACHA20_POLY1305_SHA256, SSL_CIPHER_AES_128_GCM_SHA256};
+            static constexpr uint16_t OKHTTP_ORDER[] = {
+                    SSL_CIPHER_AES_128_GCM_SHA256, SSL_CIPHER_AES_256_GCM_SHA384, SSL_CIPHER_CHACHA20_POLY1305_SHA256};
+            std::span<const uint16_t> order;
+            if (profile == TlsClientProfile::FIREFOX) {
+                order = FIREFOX_ORDER;
+            } else if (profile == TlsClientProfile::SAFARI) {
+                order = SAFARI_ORDER;
+            } else if (profile == TlsClientProfile::OKHTTP) {
+                order = OKHTTP_ORDER;
+            }
+            if (!order.empty() && !SSL_set_tls13_cipher_order(ssl.get(), order.data(), order.size())) {
+                return "Failed to set TLS 1.3 cipher order";
+            }
+        }
+
         // ECH GREASE: sent by Chrome and Firefox.
         if (is_chrome_profile(profile) || profile == TlsClientProfile::FIREFOX) {
             SSL_set_enable_ech_grease(ssl.get(), 1);
+            // Firefox 162 pads the synthetic inner hello to 224 bytes for typical hostnames.
+            // NSS randomly advertises AES-128-GCM or ChaCha20-Poly1305 in the dummy ECH extension.
+            if (!quic && profile == TlsClientProfile::FIREFOX
+                    && !SSL_set_ech_grease_options(ssl.get(), 224, /*random_aead=*/1)) {
+                return "Failed to set ECH GREASE options";
+            }
         }
 
         // ALPS (application settings): only Chrome sends it.

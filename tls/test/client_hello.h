@@ -21,6 +21,9 @@ constexpr uint16_t EXT_SIGNATURE_ALGORITHMS = 13;
 /** The application_layer_protocol_negotiation extension codepoint. */
 constexpr uint16_t EXT_ALPN = 16;
 
+/** The compress_certificate extension codepoint (RFC 8879). */
+constexpr uint16_t EXT_CERT_COMPRESSION = 27;
+
 /** The supported_versions extension codepoint. */
 constexpr uint16_t EXT_SUPPORTED_VERSIONS = 43;
 
@@ -41,6 +44,12 @@ struct ClientHello {
     std::string sni;
     /** The legacy version from the ClientHello body. */
     uint16_t hello_version = 0;
+    /** Certificate compression algorithms in wire order. */
+    std::vector<uint16_t> cert_compression;
+    /** Length of the legacy session ID, excluding its length prefix. */
+    uint8_t session_id_length = 0;
+    /** Legacy compression methods in wire order. */
+    std::vector<uint8_t> compression_methods;
     /** The supported_versions list, in wire order. GREASE values are not removed. */
     std::vector<uint16_t> supported_versions;
     /** The cipher suite list, in wire order. GREASE values are not removed. */
@@ -57,6 +66,8 @@ struct ClientHello {
     std::vector<uint16_t> supported_groups;
     /** The key_share group list, in wire order. GREASE values are not removed. */
     std::vector<uint16_t> key_share_groups;
+    /** Encoded key lengths in the same order as key_share_groups. */
+    std::vector<uint16_t> key_share_lengths;
 };
 
 /**

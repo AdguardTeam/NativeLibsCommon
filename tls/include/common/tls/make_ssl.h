@@ -19,7 +19,7 @@ using SslPtr = UniquePtr<SSL, &SSL_free>;
  *
  * `CHROME`, `CHROME_CANARY`, `SAFARI` and `FIREFOX` reproduce the respective browser ClientHello
  * (matching JA4);
- * `OKHTTP` reproduces the OkHttp Android HTTP client;
+ * `OKHTTP` reproduces the OkHttp 5.3.0 ClientHello on Android 16;
  * `OPENSSL_DEFAULT` reproduces the default OpenSSL 3.x ClientHello (matching JA4);
  * `BORINGSSL_DEFAULT` applies no mimicry and emits the plain BoringSSL library-default ClientHello.
  *
@@ -31,7 +31,7 @@ enum class TlsClientProfile {
     CHROME_CANARY,     ///< Chrome Canary-like ClientHello (currently the same as `CHROME`)
     SAFARI,            ///< Safari-like ClientHello
     FIREFOX,           ///< Firefox-like ClientHello
-    OKHTTP,            ///< OkHttp (Android) client
+    OKHTTP,            ///< OkHttp (Android 16) client
     OPENSSL_DEFAULT,   ///< OpenSSL default ClientHello
     BORINGSSL_DEFAULT, ///< No mimicry — BoringSSL library defaults
 };
