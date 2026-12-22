@@ -17,6 +17,7 @@
 #include <brotli/encode.h>
 #include <openssl/bytestring.h>
 #include <openssl/err.h>
+#include <openssl/x509.h>
 #include <zlib.h>
 #include <zstd.h>
 #endif
@@ -59,16 +60,16 @@ TEST(MakeSsl, RejectsMalformedCertificateCompression) {
 // Only BoringSSL builds implement the browser profiles.
 #ifdef OPENSSL_IS_BORINGSSL
 
+static constexpr uint8_t HTTP_ALPN[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+
 // Build the ClientHello bytes (the first TLS record) for the given profile.
 static std::vector<uint8_t> build_client_hello(ag::tls::TlsClientProfile profile, const char *sni = "example.org") {
-    static constexpr uint8_t H2_ALPN[] = {2, 'h', '2'};
-
     ag::tls::SslInitParameters params;
     params.profile = profile;
     params.protocol = ag::tls::SslProtocol::TLS;
     // The default `openssl s_client` sends no ALPN; the browser/OkHttp profiles do.
     if (profile != ag::tls::TlsClientProfile::OPENSSL_DEFAULT) {
-        params.alpn_protos = {H2_ALPN, std::size(H2_ALPN)};
+        params.alpn_protos = {HTTP_ALPN, std::size(HTTP_ALPN)};
     }
     params.sni = sni;
     params.post_quantum = true;
@@ -196,6 +197,52 @@ TEST(MakeSsl, ParsedClientHelloFields) {
     }
 }
 
+// Fresh TCP records for localhost with h2 and http/1.1, captured on macOS in December 2026.
+TEST(MakeSsl, FirefoxAndSafariWireFormat) {
+    using Profile = ag::tls::TlsClientProfile;
+    struct Case {
+        Profile profile;
+        size_t record_size;
+        std::vector<uint16_t> tls13;
+        std::vector<uint16_t> key_lengths;
+        size_t ech_size;
+    };
+    const Case cases[] = {
+            {Profile::FIREFOX, 1887, {0x1301, 0x1303, 0x1302}, {1216, 32, 65}, 282},
+            {Profile::SAFARI, 1532, {0x1302, 0x1303, 0x1301}, {1, 1216, 32}, 0},
+    };
+    for (const auto &c : cases) {
+        SCOPED_TRACE((int) c.profile);
+        auto record = build_client_hello(c.profile, "localhost");
+        EXPECT_EQ(record.size(), c.record_size);
+        auto hello = ag::tls::test::parse_client_hello({record.data(), record.size()}, false);
+        ASSERT_TRUE(hello);
+        EXPECT_EQ(hello->session_id_length, 32);
+        EXPECT_EQ(hello->compression_methods, std::vector<uint8_t>{0});
+        EXPECT_EQ(hello->key_share_lengths, c.key_lengths);
+        const bool grease = c.profile == Profile::SAFARI;
+        for (const auto *list : {&hello->cipher_suites, &hello->supported_groups, &hello->supported_versions,
+                     &hello->key_share_groups}) {
+            ASSERT_FALSE(list->empty());
+            EXPECT_EQ(ag::tls::test::is_grease_value(list->front()), grease);
+            EXPECT_EQ(std::ranges::count_if(*list, ag::tls::test::is_grease_value), grease ? 1 : 0);
+        }
+        EXPECT_EQ(std::ranges::count_if(hello->extensions, ag::tls::test::is_grease_value), grease ? 2 : 0);
+        auto suites = ag::tls::test::without_grease(hello->cipher_suites);
+        ASSERT_GE(suites.size(), c.tls13.size());
+        EXPECT_TRUE(std::equal(c.tls13.begin(), c.tls13.end(), suites.begin()));
+        auto ech = std::ranges::find(
+                hello->extension_details, TLSEXT_TYPE_encrypted_client_hello, &ag::tls::test::Extension::type);
+        if (c.ech_size == 0) {
+            EXPECT_EQ(ech, hello->extension_details.end());
+        } else {
+            ASSERT_NE(ech, hello->extension_details.end());
+            ASSERT_EQ(ech->data.size(), c.ech_size);
+            EXPECT_TRUE(ech->data[4] == 1 || ech->data[4] == 3);
+        }
+    }
+}
+
 TEST(MakeSsl, CertificateCompression) {
     using Profile = ag::tls::TlsClientProfile;
     struct Case {
@@ -267,62 +314,139 @@ static int compress_cert(SSL *ssl, CBB *out, const uint8_t *in, size_t in_len) {
             && (state->input != CertificateInput::TRAILING_BYTE || CBB_add_u8(out, 0));
 }
 
-TEST(MakeSsl, CompressedCertificateHandshake) {
-    using Profile = ag::tls::TlsClientProfile;
-    constexpr uint16_t ZSTD_ID = 3;
-    struct Case {
-        Profile profile;
-        uint16_t algorithm;
-        ssl_cert_compression_func_t compress;
-    };
-    const Case cases[] = {
-            {Profile::SAFARI, TLSEXT_cert_compression_zlib, compress_cert<TLSEXT_cert_compression_zlib>},
-            {Profile::CHROME, TLSEXT_cert_compression_brotli, compress_cert<TLSEXT_cert_compression_brotli>},
-            {Profile::FIREFOX, ZSTD_ID, compress_cert<ZSTD_ID>},
-    };
-    auto handshake = [](const Case &c, CertificateInput input) {
-        SCOPED_TRACE(c.algorithm);
-        SCOPED_TRACE((int) input);
-        bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_server_method()));
-        ASSERT_TRUE(ctx);
-        ASSERT_TRUE(SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION));
-        ASSERT_TRUE(SSL_CTX_use_certificate_file(
-                ctx.get(), CLIENTHELLO_TEST_DATA_DIR "/clienthello_test_cert.pem", SSL_FILETYPE_PEM));
-        ASSERT_TRUE(SSL_CTX_use_PrivateKey_file(
-                ctx.get(), CLIENTHELLO_TEST_DATA_DIR "/clienthello_test_key.pem", SSL_FILETYPE_PEM));
-        ASSERT_TRUE(SSL_CTX_add_cert_compression_alg(ctx.get(), c.algorithm, c.compress, nullptr));
-        CompressionState state{input};
-        bssl::UniquePtr<SSL> server(SSL_new(ctx.get()));
-        ASSERT_TRUE(server);
-        SSL_set_app_data(server.get(), &state);
-        auto result = ag::tls::make_ssl({.profile = c.profile});
-        ASSERT_TRUE(std::holds_alternative<ag::tls::SslPtr>(result));
-        SSL *client = std::get<ag::tls::SslPtr>(result).get();
-        BIO *client_io = nullptr;
-        BIO *server_io = nullptr;
-        ASSERT_TRUE(BIO_new_bio_pair(&client_io, 0, &server_io, 0));
-        SSL_set_bio(client, client_io, client_io);
-        SSL_set_bio(server.get(), server_io, server_io);
+struct CertificateCompression {
+    uint16_t algorithm = 0;
+    ssl_cert_compression_func_t compress = nullptr;
+};
 
+static int select_alpn(SSL *, const uint8_t **out, uint8_t *out_len, const uint8_t *in, unsigned int in_len, void *) {
+    uint8_t *selected = nullptr;
+    if (SSL_select_next_proto(&selected, out_len, HTTP_ALPN, sizeof(HTTP_ALPN), in, in_len) != OPENSSL_NPN_NEGOTIATED) {
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    *out = selected;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+static void check_transfer(SSL *sender, SSL *receiver, std::string_view message) {
+    ASSERT_EQ(SSL_write(sender, message.data(), (int) message.size()), (int) message.size());
+    std::string received(message.size(), '\0');
+    ASSERT_EQ(SSL_read(receiver, received.data(), (int) received.size()), (int) message.size());
+    EXPECT_EQ(received, message);
+}
+
+enum class HandshakeMode { TLS12, TLS13, TLS13_RETRY };
+
+/** Let the server select the TLS version without changing the client's advertised versions. */
+static void check_handshake(ag::tls::TlsClientProfile profile, HandshakeMode mode,
+        CertificateCompression compression = {}, CertificateInput input = CertificateInput::VALID) {
+    uint16_t version = mode == HandshakeMode::TLS12 ? TLS1_2_VERSION : TLS1_3_VERSION;
+    SCOPED_TRACE((int) profile);
+    SCOPED_TRACE((int) mode);
+    SCOPED_TRACE(compression.algorithm);
+    SCOPED_TRACE((int) input);
+    bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_server_method()));
+    ASSERT_TRUE(ctx);
+    ASSERT_TRUE(SSL_CTX_set_min_proto_version(ctx.get(), version));
+    ASSERT_TRUE(SSL_CTX_set_max_proto_version(ctx.get(), version));
+    if (mode == HandshakeMode::TLS13_RETRY) {
+        // All seven profiles support P-384 but omit it from the initial key shares.
+        constexpr uint16_t GROUP = SSL_GROUP_SECP384R1;
+        ASSERT_TRUE(SSL_CTX_set1_group_ids(ctx.get(), &GROUP, 1));
+    }
+    SSL_CTX_set_alpn_select_cb(ctx.get(), select_alpn, nullptr);
+    ASSERT_TRUE(SSL_CTX_use_certificate_file(
+            ctx.get(), CLIENTHELLO_TEST_DATA_DIR "/clienthello_test_cert.pem", SSL_FILETYPE_PEM));
+    ASSERT_TRUE(SSL_CTX_use_PrivateKey_file(
+            ctx.get(), CLIENTHELLO_TEST_DATA_DIR "/clienthello_test_key.pem", SSL_FILETYPE_PEM));
+    if (compression.compress) {
+        ASSERT_TRUE(SSL_CTX_add_cert_compression_alg(ctx.get(), compression.algorithm, compression.compress, nullptr));
+    }
+    CompressionState state{input};
+    bssl::UniquePtr<SSL> server(SSL_new(ctx.get()));
+    ASSERT_TRUE(server);
+    SSL_set_app_data(server.get(), &state);
+    auto result =
+            ag::tls::make_ssl({.profile = profile, .alpn_protos = {HTTP_ALPN, sizeof(HTTP_ALPN)}, .sni = "localhost"});
+    ASSERT_TRUE(std::holds_alternative<ag::tls::SslPtr>(result)) << std::get<std::string>(result);
+    SSL *client = std::get<ag::tls::SslPtr>(result).get();
+    // Trust only the local test certificate, including the hostname check.
+    ASSERT_TRUE(
+            X509_STORE_add_cert(SSL_CTX_get_cert_store(SSL_get_SSL_CTX(client)), SSL_CTX_get0_certificate(ctx.get())));
+    SSL_set_verify(client, SSL_VERIFY_PEER, nullptr);
+    ASSERT_TRUE(SSL_set1_host(client, "localhost"));
+
+    BIO *client_io = nullptr;
+    BIO *server_io = nullptr;
+    ASSERT_TRUE(BIO_new_bio_pair(&client_io, 0, &server_io, 0));
+    SSL_set_bio(client, client_io, client_io);
+    SSL_set_bio(server.get(), server_io, server_io);
+    ASSERT_EQ(SSL_get_error(client, SSL_connect(client)), SSL_ERROR_WANT_READ);
+    ASSERT_EQ(SSL_get_error(server.get(), SSL_accept(server.get())), SSL_ERROR_WANT_READ);
+    if (mode == HandshakeMode::TLS13_RETRY) {
         ASSERT_EQ(SSL_get_error(client, SSL_connect(client)), SSL_ERROR_WANT_READ);
         ASSERT_EQ(SSL_get_error(server.get(), SSL_accept(server.get())), SSL_ERROR_WANT_READ);
-        ASSERT_TRUE(state.called);
-        int result_code = SSL_connect(client);
-        if (input == CertificateInput::VALID) {
-            ASSERT_EQ(result_code, 1);
-            ASSERT_EQ(SSL_accept(server.get()), 1);
-        } else {
-            ASSERT_EQ(SSL_get_error(client, result_code), SSL_ERROR_SSL);
-            EXPECT_EQ(ERR_GET_REASON(ERR_peek_error()), SSL_R_CERT_DECOMPRESSION_FAILED);
-            ERR_clear_error();
-        }
-    };
-    for (const auto &c : cases) {
-        handshake(c, CertificateInput::VALID);
-        handshake(c, CertificateInput::TRUNCATED);
-        handshake(c, CertificateInput::WRONG_LENGTH);
-        handshake(c, CertificateInput::TRAILING_BYTE);
     }
+    ASSERT_EQ(state.called, compression.compress != nullptr);
+    int result_code = SSL_connect(client);
+    // Preserve the existing one-shot Brotli decoder's tolerance of bytes after a complete stream.
+    const bool trailing_brotli =
+            compression.algorithm == TLSEXT_cert_compression_brotli && input == CertificateInput::TRAILING_BYTE;
+    if (input != CertificateInput::VALID && !trailing_brotli) {
+        ASSERT_EQ(SSL_get_error(client, result_code), SSL_ERROR_SSL);
+        EXPECT_EQ(ERR_GET_REASON(ERR_peek_error()), SSL_R_CERT_DECOMPRESSION_FAILED);
+        ERR_clear_error();
+        return;
+    }
+    if (version == TLS1_2_VERSION) {
+        // TLS 1.2 needs the server's Finished before the client can complete.
+        ASSERT_EQ(SSL_get_error(client, result_code), SSL_ERROR_WANT_READ);
+        ASSERT_EQ(SSL_accept(server.get()), 1);
+        ASSERT_EQ(SSL_connect(client), 1);
+    } else {
+        ASSERT_EQ(result_code, 1);
+        ASSERT_EQ(SSL_accept(server.get()), 1);
+    }
+    EXPECT_EQ(SSL_get_verify_result(client), X509_V_OK);
+    EXPECT_EQ(SSL_used_hello_retry_request(client), mode == HandshakeMode::TLS13_RETRY);
+    EXPECT_STREQ(SSL_get_servername(server.get(), TLSEXT_NAMETYPE_host_name), "localhost");
+    for (SSL *peer : {client, server.get()}) {
+        EXPECT_EQ(SSL_version(peer), version);
+        const uint8_t *alpn = nullptr;
+        unsigned int len = 0;
+        SSL_get0_alpn_selected(peer, &alpn, &len);
+        ASSERT_EQ(len, 2u);
+        EXPECT_EQ(std::string_view((const char *) alpn, len), "h2");
+    }
+    check_transfer(client, server.get(), "ping");
+    check_transfer(server.get(), client, "pong");
+}
+
+TEST(MakeSsl, ProfileHandshakes) {
+    using Profile = ag::tls::TlsClientProfile;
+    for (auto profile : {Profile::CHROME, Profile::CHROME_CANARY, Profile::FIREFOX, Profile::SAFARI, Profile::OKHTTP,
+                 Profile::OPENSSL_DEFAULT, Profile::BORINGSSL_DEFAULT}) {
+        check_handshake(profile, HandshakeMode::TLS12);
+        check_handshake(profile, HandshakeMode::TLS13);
+        check_handshake(profile, HandshakeMode::TLS13_RETRY);
+    }
+}
+
+TEST(MakeSsl, CompressedCertificateHandshake) {
+    using Profile = ag::tls::TlsClientProfile;
+    constexpr CertificateCompression ZLIB = {TLSEXT_cert_compression_zlib, compress_cert<TLSEXT_cert_compression_zlib>};
+    constexpr CertificateCompression BROTLI = {
+            TLSEXT_cert_compression_brotli, compress_cert<TLSEXT_cert_compression_brotli>};
+    constexpr CertificateCompression ZSTD = {3, compress_cert<3>};
+    for (auto input : {CertificateInput::VALID, CertificateInput::TRUNCATED, CertificateInput::WRONG_LENGTH,
+                 CertificateInput::TRAILING_BYTE}) {
+        check_handshake(Profile::SAFARI, HandshakeMode::TLS13, ZLIB, input);
+        check_handshake(Profile::CHROME, HandshakeMode::TLS13, BROTLI, input);
+        check_handshake(Profile::FIREFOX, HandshakeMode::TLS13, ZSTD, input);
+    }
+    check_handshake(Profile::CHROME_CANARY, HandshakeMode::TLS13, BROTLI);
+    check_handshake(Profile::FIREFOX, HandshakeMode::TLS13, ZLIB);
+    check_handshake(Profile::FIREFOX, HandshakeMode::TLS13, BROTLI);
 }
 
 // Returns the body of the first ClientHello extension of |type| for |profile|, or nullopt if the

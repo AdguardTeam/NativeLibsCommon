@@ -198,6 +198,7 @@ static int hello_parse(Parser *parser, U8View data) {
         return 0;
     }
 
+    parser->hello.session_id_length = c->session_id.len;
     const uint8_t *d = c->session_id.data + c->session_id.len;
 
     // cipher_suite[]
@@ -224,6 +225,7 @@ static int hello_parse(Parser *parser, U8View data) {
         return 0;
     }
 
+    parser->hello.compression_methods.assign(d + 1, d + 1 + size);
     d += 1 + size;
 
     parser->buf = {d, size_t(end - d)};
@@ -359,12 +361,16 @@ static int ext_key_share_parse(Parser *parser, const uint8_t *data, size_t len) 
     end = data + size;
 
     while (data != end) {
+        if (end - data < 4) {
+            return 0;
+        }
         int group = read_u16(data, end);
         int key_length = read_u16(data + 2, end);
-        if (group < 0 || key_length < 0 || data + 4 + key_length > end) {
+        if (group < 0 || key_length < 0 || key_length > end - data - 4) {
             return 0;
         }
         parser->hello.key_share_groups.emplace_back((uint16_t) group);
+        parser->hello.key_share_lengths.emplace_back((uint16_t) key_length);
         data += 4 + key_length;
     }
 

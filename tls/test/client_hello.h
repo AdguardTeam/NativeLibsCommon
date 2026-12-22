@@ -46,6 +46,10 @@ struct ClientHello {
     uint16_t hello_version = 0;
     /** Certificate compression algorithms in wire order. */
     std::vector<uint16_t> cert_compression;
+    /** Length of the legacy session ID, excluding its length prefix. */
+    uint8_t session_id_length = 0;
+    /** Legacy compression methods in wire order. */
+    std::vector<uint8_t> compression_methods;
     /** The supported_versions list, in wire order. GREASE values are not removed. */
     std::vector<uint16_t> supported_versions;
     /** The cipher suite list, in wire order. GREASE values are not removed. */
@@ -62,6 +66,8 @@ struct ClientHello {
     std::vector<uint16_t> supported_groups;
     /** The key_share group list, in wire order. GREASE values are not removed. */
     std::vector<uint16_t> key_share_groups;
+    /** Encoded key lengths in the same order as key_share_groups. */
+    std::vector<uint16_t> key_share_lengths;
 };
 
 /**

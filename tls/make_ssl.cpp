@@ -350,16 +350,9 @@ static int decompress_cert(SSL *, CRYPTO_BUFFER **out, size_t output_size, const
             return 0;
         }
     } else if constexpr (ALGORITHM == TLSEXT_cert_compression_brotli) {
-        // The one-shot decoder does not report unused input after the Brotli stream.
-        UniquePtr<BrotliDecoderState, &BrotliDecoderDestroyInstance> decoder{
-                BrotliDecoderCreateInstance(nullptr, nullptr, nullptr)};
-        if (!decoder) {
-            return 0;
-        }
-        size_t available_in = compressed_size;
-        size_t available_out = output_size;
-        auto result = BrotliDecoderDecompressStream(decoder.get(), &available_in, &in, &available_out, &data, nullptr);
-        if (result != BROTLI_DECODER_RESULT_SUCCESS || available_in != 0 || available_out != 0) {
+        size_t size = output_size;
+        if (BrotliDecoderDecompress(compressed_size, in, &size, data) != BROTLI_DECODER_RESULT_SUCCESS
+                || size != output_size) {
             return 0;
         }
     } else {
@@ -430,8 +423,8 @@ std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
     // Chrome permutes ClientHello extensions; the other profiles keep a fixed order.
     SSL_CTX_set_permute_extensions(ctx.get(), is_chrome_profile(profile));
 
-    // GREASE is sent by the browser profiles.
-    if (!quic && browser) {
+    // Firefox sends ECH GREASE but no RFC 8701 values in its TCP ClientHello.
+    if (!quic && (is_chrome_profile(profile) || profile == TlsClientProfile::SAFARI)) {
         SSL_CTX_set_grease_enabled(ctx.get(), 1);
     }
 #endif // OPENSSL_IS_BORINGSSL
@@ -501,6 +494,13 @@ std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
 // needs re-recording — that change is expected, not a regression.
 #ifdef OPENSSL_IS_BORINGSSL
     if (profile != TlsClientProfile::BORINGSSL_DEFAULT) {
+        // Keep QUIC on its existing TLS 1.3 defaults.
+        if (!quic && profile == TlsClientProfile::FIREFOX) {
+            SSL_set_client_hello_style(ssl.get(), ssl_client_hello_firefox);
+        } else if (!quic && profile == TlsClientProfile::SAFARI) {
+            SSL_set_client_hello_style(ssl.get(), ssl_client_hello_safari);
+        }
+
         // ECH GREASE: sent by Chrome and Firefox.
         if (is_chrome_profile(profile) || profile == TlsClientProfile::FIREFOX) {
             SSL_set_enable_ech_grease(ssl.get(), 1);

@@ -21,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Fixed the certificate compression algorithms advertised in ClientHello. The Safari
   profile now offers only zlib, and Firefox offers zlib, Brotli, and Zstandard in that order.
+- Matched the TLS 1.3 cipher order of Safari and Firefox over TCP. The Firefox
+  profile now omits ordinary GREASE values and uses Firefox-style ECH GREASE.
 
 ### Security
 
