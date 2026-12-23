@@ -75,6 +75,10 @@ struct ClientHelloView {
     std::vector<uint16_t> key_share_lengths;
     std::map<uint16_t, std::vector<uint8_t>> fixed_extensions;
     std::vector<std::vector<uint8_t>> grease_bodies;
+    /** Key exchange bodies of the GREASE key share entries. */
+    std::vector<std::vector<uint8_t>> grease_key_shares;
+    /** Whether the GREASE key share uses the GREASE codepoint of supported_groups. Unset without both. */
+    std::optional<bool> grease_key_share_matches_group;
     std::string sni;
     std::vector<uint16_t> cipher_suites;
     std::vector<uint16_t> extensions;
@@ -146,6 +150,30 @@ static std::vector<uint16_t> normalize_grease(std::vector<uint16_t> values) {
 }
 
 /** Keep stable extension bodies, comparing randomized vectors through their parsed fields. */
+/** Return the key exchange bodies of the GREASE key share entries. */
+static std::vector<std::vector<uint8_t>> grease_key_shares(const std::vector<uint8_t> &data) {
+    std::vector<std::vector<uint8_t>> result;
+    CBS body;
+    CBS shares;
+    CBS_init(&body, data.data(), data.size());
+    if (!CBS_get_u16_length_prefixed(&body, &shares)) {
+        return result;
+    }
+    uint16_t group;
+    CBS key;
+    while (CBS_get_u16(&shares, &group) && CBS_get_u16_length_prefixed(&shares, &key)) {
+        if (is_grease_value(group)) {
+            result.emplace_back(CBS_data(&key), CBS_data(&key) + CBS_len(&key));
+        }
+    }
+    return result;
+}
+
+static std::optional<uint16_t> first_grease(const std::vector<uint16_t> &values) {
+    auto it = std::ranges::find_if(values, is_grease_value);
+    return it == values.end() ? std::nullopt : std::make_optional(*it);
+}
+
 static ClientHelloView clean_client_hello(const ClientHello &parsed, size_t record_size) {
     ClientHelloView hello;
     hello.record_size = record_size;
@@ -162,12 +190,20 @@ static ClientHelloView clean_client_hello(const ClientHello &parsed, size_t reco
     hello.key_share_groups = normalize_grease(parsed.key_share_groups);
     hello.key_share_lengths = parsed.key_share_lengths;
     hello.alpn = parsed.alpn_protocols;
+    const std::optional<uint16_t> group_grease = first_grease(parsed.supported_groups);
+    const std::optional<uint16_t> key_share_grease = first_grease(parsed.key_share_groups);
+    if (group_grease && key_share_grease) {
+        hello.grease_key_share_matches_group = *group_grease == *key_share_grease;
+    }
     for (const Extension &ext : parsed.extension_details) {
         switch (ext.type) {
         case EXT_SUPPORTED_GROUPS:
         case EXT_SIGNATURE_ALGORITHMS:
         case EXT_SUPPORTED_VERSIONS:
+            break;
         case EXT_KEY_SHARE:
+            // The key exchange values are random. Only the GREASE entries have a fixed body.
+            hello.grease_key_shares = grease_key_shares(ext.data);
             break;
         case TLSEXT_TYPE_encrypted_client_hello:
             hello.ech = ext.data;
@@ -200,6 +236,21 @@ static bool valid_ech_grease(const std::vector<uint8_t> &data, bool chrome) {
     // A padded synthetic inner ClientHello and a 16-byte AEAD tag.
     size_t len = CBS_len(&payload);
     return chrome ? len >= 144 && len <= 240 && (len - 16) % 32 == 0 : len == 240;
+}
+
+/** Return the HPKE AEAD ID of an ECH extension body, or `std::nullopt` if the body is too short. */
+static std::optional<uint16_t> ech_aead(const std::vector<uint8_t> &data) {
+    CBS body;
+    CBS_init(&body, data.data(), data.size());
+    uint16_t aead;
+    if (!CBS_skip(&body, 3) || !CBS_get_u16(&body, &aead)) {
+        return std::nullopt;
+    }
+    return aead;
+}
+
+static std::string bytes_to_hex(const std::vector<uint8_t> &data) {
+    return ag::format("{:02x}", fmt::join(data, ""));
 }
 
 static std::string to_hex(uint16_t value) {
@@ -476,13 +527,25 @@ static std::string diff_client_hellos(const ClientHelloView &actual, std::string
             || actual.compression_methods != expected.compression_methods) {
         out += "Legacy version, session ID length or compression methods differ\n";
     }
+    if (permuted_extensions && actual.ech && expected.ech && ech_aead(*actual.ech) != ech_aead(*expected.ech)) {
+        // Chrome selects the AEAD from the hardware AES support, so both sides use the same one on one machine.
+        // Firefox selects it at random, so the AEAD is not compared for Firefox.
+        out += "ECH GREASE AEAD differs\n";
+    }
     if (actual.grease_bodies != expected.grease_bodies) {
         out += "GREASE extension bodies differ\n";
+    }
+    if (actual.grease_key_shares != expected.grease_key_shares) {
+        out += "GREASE key share bodies differ\n";
+    }
+    if (actual.grease_key_share_matches_group != expected.grease_key_share_matches_group) {
+        out += "GREASE key share and supported_groups codepoint relation differs\n";
     }
     for (const auto &[type, body] : actual.fixed_extensions) {
         auto it = expected.fixed_extensions.find(type);
         if (it != expected.fixed_extensions.end() && it->second != body) {
-            out += ag::format("{} extension body differs\n", extension_name(type));
+            out += ag::format("{} extension body differs:\n    {}: {}\n    {}: {}\n", extension_name(type), actual_name,
+                    bytes_to_hex(body), expected_name, bytes_to_hex(it->second));
         }
     }
     if (actual.sni != expected.sni) {
@@ -1260,7 +1323,36 @@ TEST(ClientHelloProfiles, WireDifferences) {
     actual = reference;
     actual.fixed_extensions[TLSEXT_TYPE_record_size_limit] = {0x40, 0x00};
     reference.fixed_extensions[TLSEXT_TYPE_record_size_limit] = {0x40, 0x01};
+    EXPECT_NE(std::string::npos, diff().find("4000"));
+    reference = actual;
+    ASSERT_TRUE(diff().empty());
+    actual.ech->at(4) = 3;
     EXPECT_FALSE(diff().empty());
+    EXPECT_EQ(std::string::npos, diff_client_hellos(actual, "browser", reference, "profile", false).find("AEAD"));
+    actual = reference;
+    reference.grease_key_shares = {{0}};
+    actual.grease_key_shares = {{1}};
+    EXPECT_FALSE(diff().empty());
+    actual = reference;
+    reference.grease_key_share_matches_group = true;
+    actual.grease_key_share_matches_group = false;
+    EXPECT_FALSE(diff().empty());
+}
+
+// The GREASE key share body and its codepoint relation come from the raw key_share extension.
+TEST(ClientHelloProfiles, GreaseKeyShare) {
+    const std::vector<std::string> alpn = {"h2", "http/1.1"};
+    std::string error;
+    const std::optional<std::vector<uint8_t>> record =
+            build_profile_client_hello(TlsClientProfile::CHROME, "localhost", alpn, error);
+    ASSERT_TRUE(record.has_value()) << error;
+    std::optional<ClientHello> parsed = parse_client_hello({record->data(), record->size()}, false);
+    ASSERT_TRUE(parsed.has_value());
+    ClientHelloView hello = clean_client_hello(*parsed, record->size());
+    EXPECT_EQ(hello.grease_key_shares, std::vector<std::vector<uint8_t>>{{0}});
+    EXPECT_EQ(hello.grease_key_share_matches_group, true);
+    ASSERT_TRUE(hello.ech.has_value());
+    EXPECT_TRUE(ech_aead(*hello.ech).has_value());
 }
 
 // Guards the diff machinery without a browser. A mismatched profile must produce a readable

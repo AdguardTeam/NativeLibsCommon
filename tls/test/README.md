@@ -66,7 +66,12 @@ For each browser the test does the following:
    methods, cipher order, ALPN, signature algorithms, supported groups,
    key share groups and lengths, certificate compression algorithms and
    fixed extension bodies. The test compares GREASE positions and counts
-   using `0x0a0a` as a placeholder for each randomized codepoint.
+   using `0x0a0a` as a placeholder for each randomized codepoint. It also
+   compares the GREASE extension and key share bodies, and checks that the
+   GREASE key share and the GREASE supported group use the same codepoint.
+   For Chrome and Canary, it compares the ECH GREASE AEAD. Firefox selects
+   the AEAD at random, so the test does not compare it for Firefox. A
+   different fixed extension body is shown in hex in the diff.
 8. Checks extension order for Firefox and Safari. Chrome and Canary shuffle
    their extensions between two GREASE entries, so the test compares the
    sorted lists and checks both boundary entries.
