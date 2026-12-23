@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+### Changed
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+### Security
+
+## [8.2.5] - 2026-12-22
+
+### Added
+
 - Added `23_client_hello_options.patch` to the BoringSSL recipe. It exports
   `SSL_set_tls13_cipher_order()` to set the TLS 1.3 cipher suite order and
   `SSL_set_ech_grease_options()` to configure ECH GREASE padding and AEAD selection.
@@ -19,18 +33,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Added `zlib/1.4` and `zstd/1.6.0` as direct Conan dependencies for RFC 8879 certificate
   compression on non-MIPS builds.
 
-### Deprecated
-
-### Removed
-
 ### Fixed
 
 - Fixed the certificate compression algorithms advertised in ClientHello. The Safari
   profile now offers only zlib, and Firefox offers zlib, Brotli, and Zstandard in that order.
 - Matched the TLS 1.3 cipher order of Safari and Firefox over TCP. The Firefox
   profile now omits ordinary GREASE values and uses Firefox-style ECH GREASE.
-
-### Security
 
 ## [8.2.4] - 2026-12-14
 
@@ -1375,7 +1383,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Introduce Error class
 
-[Unreleased]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.4...HEAD
+[Unreleased]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.5...HEAD
+[8.2.5]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.4...v8.2.5
 [8.2.4]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.3...v8.2.4
 [8.2.3]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.2...v8.2.3
 [8.2.2]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.1...v8.2.2
