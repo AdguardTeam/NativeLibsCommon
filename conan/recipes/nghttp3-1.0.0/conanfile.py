@@ -9,9 +9,13 @@ class NGHttp3Conan(ConanFile):
     name = "nghttp3"
     version = "1.0.0"
     settings = "os", "compiler", "build_type", "arch"
-    options = {}
-    default_options = {}
+    options = {"fPIC": [True, False]}
+    default_options = {"fPIC": True}
     exports_sources = ["CMakeLists.txt", "patches/*"]
+
+    def config_options(self):
+        if self.settings.os == "Windows":
+            del self.options.fPIC
 
     def source(self):
         self.run("git clone https://github.com/ngtcp2/nghttp3.git source_subfolder")

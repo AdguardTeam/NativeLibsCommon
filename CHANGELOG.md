@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added the `fPIC` option to the custom `nghttp3/1.0.0` Conan recipe. It defaults
+  to `True` and is removed on Windows.
+
 ### Changed
 
 ### Deprecated
