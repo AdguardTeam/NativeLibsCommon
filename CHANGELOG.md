@@ -8,9 +8,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Added the `fPIC` option to the custom `nghttp3/1.0.0` Conan recipe. It defaults
-  to `True` and is removed on Windows.
-
 ### Changed
 
 ### Deprecated
@@ -20,6 +17,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 ### Security
+
+## [8.2.6] - 2026-12-25
+
+### Added
+
+- Added the `fPIC` option to the custom `nghttp3/1.0.0` Conan recipe. It defaults
+  to `True` and is removed on Windows.
 
 ## [8.2.5] - 2026-12-22
 
@@ -1386,7 +1390,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Introduce Error class
 
-[Unreleased]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.5...HEAD
+[Unreleased]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.6...HEAD
+[8.2.6]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.5...v8.2.6
 [8.2.5]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.4...v8.2.5
 [8.2.4]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.3...v8.2.4
 [8.2.3]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.2...v8.2.3
