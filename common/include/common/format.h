@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdio>
+
 #include <fmt/format.h>
 
 namespace ag {
@@ -178,16 +180,33 @@ public:
 template <typename... Args>
 using StrictFormatString = BasicStrictFormatString<char, std::type_identity_t<Args>..., int>;
 
+namespace detail {
+
+/**
+ * Formats the arguments, optionally appends a newline, and writes the result to `file`.
+ * A write error is ignored. `fmt::print()` aborts the program on a write error, because exceptions are disabled.
+ * A write can fail, for example, if the stream is closed or if it is a pipe without a reader.
+ */
+void vprint(FILE *file, fmt::string_view fmt, fmt::format_args args, bool newline);
+
+} // namespace detail
+
+/**
+ * Formats the arguments and writes the result to `stdout`.
+ * Unlike `fmt::print()`, it does not abort the program if the write fails.
+ */
 template <typename... T>
 FMT_INLINE void print(StrictFormatString<T...> fmt, T &&...args) {
-    const auto &vargs = fmt::make_format_args(args...);
-    return fmt::vprint(fmt, vargs);
+    detail::vprint(stdout, fmt, fmt::make_format_args(args...), /*newline*/ false);
 }
 
+/**
+ * Formats the arguments and writes the result to `file`.
+ * Unlike `fmt::print()`, it does not abort the program if the write fails.
+ */
 template <typename... T>
 FMT_INLINE void print(FILE *file, StrictFormatString<T...> fmt, T &&...args) {
-    const auto &vargs = fmt::make_format_args(args...);
-    return fmt::vprint(file, fmt, vargs);
+    detail::vprint(file, fmt, fmt::make_format_args(args...), /*newline*/ false);
 }
 
 /**
@@ -195,8 +214,7 @@ FMT_INLINE void print(FILE *file, StrictFormatString<T...> fmt, T &&...args) {
  */
 template <typename... T>
 FMT_INLINE void println(StrictFormatString<T...> fmt, T &&...args) {
-    const auto &vargs = fmt::make_format_args(args...);
-    return fmt::vprintln(stdout, fmt, vargs);
+    detail::vprint(stdout, fmt, fmt::make_format_args(args...), /*newline*/ true);
 }
 
 /**
@@ -204,8 +222,7 @@ FMT_INLINE void println(StrictFormatString<T...> fmt, T &&...args) {
  */
 template <typename... T>
 FMT_INLINE void println(FILE *file, StrictFormatString<T...> fmt, T &&...args) {
-    const auto &vargs = fmt::make_format_args(args...);
-    return fmt::vprintln(file, fmt, vargs);
+    detail::vprint(file, fmt, fmt::make_format_args(args...), /*newline*/ true);
 }
 
 template <typename... T>

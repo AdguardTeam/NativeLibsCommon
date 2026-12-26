@@ -11,6 +11,7 @@ set(SOURCE_FILES
         coro_exception_handler.cpp
         error.cpp
         file.cpp
+        format.cpp
         logger.cpp
         net_utils.cpp
         network_monitor.cpp
