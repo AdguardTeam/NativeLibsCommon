@@ -16,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `ag::print()` and `ag::println()` no longer abort the program when a write fails,
+  for example, when the stream is closed or is a pipe without a reader. They ignore the error.
+
 ### Security
 
 ## [8.2.6] - 2026-12-25

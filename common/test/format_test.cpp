@@ -4,6 +4,7 @@
 #include "common/format.h"
 
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -113,4 +114,25 @@ TEST(Format, PrintlnWritesToStdout) {
     ASSERT_EQ("value 42\n", capture_stdout([] {
         ag::println("value {}", 42);
     }));
+}
+
+/**
+ * Opens a file for reading only, so every write to the returned stream fails.
+ */
+static FilePtr open_read_only_file() {
+    std::filesystem::path path = std::filesystem::temp_directory_path() / "ag_format_test_read_only.txt";
+    FilePtr writable{fopen(path.string().c_str(), "w")};
+    if (writable == nullptr) {
+        return nullptr;
+    }
+    writable.reset();
+    return FilePtr{fopen(path.string().c_str(), "r")};
+}
+
+TEST(Format, PrintIgnoresWriteError) {
+    FilePtr file = open_read_only_file();
+    ASSERT_NE(file, nullptr);
+    ag::print(file.get(), "value {}", 42);
+    ag::println(file.get(), "value {}", 42);
+    ASSERT_NE(0, ferror(file.get()));
 }
