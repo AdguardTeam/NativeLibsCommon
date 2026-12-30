@@ -16,10 +16,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+### Security
+
+## [8.2.7] - 2026-12-30
+
+### Fixed
+
 - `ag::print()` and `ag::println()` no longer abort the program when a write fails,
   for example, when the stream is closed or is a pipe without a reader. They ignore the error.
-
-### Security
 
 ## [8.2.6] - 2026-12-25
 
@@ -1393,7 +1397,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Introduce Error class
 
-[Unreleased]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.6...HEAD
+[Unreleased]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.7...HEAD
+[8.2.7]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.6...v8.2.7
 [8.2.6]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.5...v8.2.6
 [8.2.5]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.4...v8.2.5
 [8.2.4]: https://github.com/AdguardTeam/NativeLibsCommon/compare/v8.2.3...v8.2.4
